@@ -637,6 +637,15 @@ class Lighting(unittest.TestCase):
         frame.run(self.LAMP, self.LAMP, "wait 31")                  # off, on again, then the time passes
         self.assertEqual(frame.lamp(), 0)
 
+    def test_every_tap_gives_the_light_its_full_time_again(self):
+        frame = Frame(seen="5000", light="7", light_off="30")
+        frame.run(self.LAMP, "wait 20", NEXT, "wait 20")            # turning a page renews the time
+        self.assertEqual(frame.lamp(), 7)
+        frame.run(self.LAMP, self.LAMP, "wait 20", BACK, "wait 20")            # and so does turning back
+        self.assertEqual(frame.lamp(), 7)
+        frame.run(self.LAMP, self.LAMP, "wait 20", NEXT, "wait 31")
+        self.assertEqual(frame.lamp(), 0)
+
     def test_never_means_never(self):
         frame = Frame(seen="5000", light="7")
         frame.run(self.LAMP, "wait 4000")

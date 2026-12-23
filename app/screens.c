@@ -1867,8 +1867,13 @@ void ui_tap(int x, int y)
             act(&zones[i]);
             settings_light();
             ui.urgent = 1;
-            return;
+            break;
         }
+    /* Every tap gives a light switched on by hand its full time again. */
+    if (ui.light_off_at) {
+        int seconds = setting("light-off", 0);
+        ui.light_off_at = seconds > 0 ? current_time + seconds : 0;
+    }
 }
 
 void ui_tick(double now)
