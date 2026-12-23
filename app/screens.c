@@ -28,7 +28,7 @@ enum action {
     ACT_KEY, ACT_SHIFT, ACT_SYMBOLS, ACT_BACKSPACE, ACT_SPACE, ACT_OK, ACT_CANCEL,
     ACT_LIGHT, ACT_OPEN_LIGHT, ACT_LIGHT_SET, ACT_LIGHT_STEP, ACT_LIGHT_SIGNAL, ACT_LIGHT_AUTO_OFF,
     ACT_OPEN_TELEGRAM, ACT_TELEGRAM_SET, ACT_RESET_ASK, ACT_RESET_YES, ACT_WIZARD_NEXT,
-    ACT_OPEN_LANGUAGE, ACT_LANGUAGE_SET, ACT_WIFI_PICK, ACT_WIFI_SCAN, ACT_SHOW_LOGIN, ACT_WIZARD_BACK, ACT_SEARCH, ACT_SEARCH_CLEAR, ACT_TEXT_SIZE, ACT_CHAT_MODE,
+    ACT_OPEN_LANGUAGE, ACT_LANGUAGE_SET, ACT_WIFI_PICK, ACT_WIFI_SCAN, ACT_SHOW_LOGIN, ACT_WIZARD_BACK, ACT_SEARCH, ACT_SEARCH_CLEAR, ACT_TEXT_SIZE, ACT_MESSAGE_ORDER, ACT_CHAT_MODE,
     ACT_ORIENTATION_SET, ACT_NOTICE_CLOSE, ACT_REMOTE, ACT_REMOTE_SET, ACT_REMOTE_YES
 };
 enum { MARGIN = 28, HEADER = 88, ROW = 96, FOOTER = 104, MAX_ZONES = 96, MAX_LINES = 400,
@@ -43,7 +43,7 @@ static struct {
     int flash;                  /* next draw is a full flashing refresh */
     double last_touch;
     /* frame */
-    int message;                /* index in the pile of messages, oldest first */
+    int message;                /* index in the pile of messages, in the chosen order */
     int page, pages;            /* pages of a long text */
     int had_messages;           /* the pile was not empty at the last draw */
     /* chat picker */
@@ -572,17 +572,37 @@ static void signal_light(void)
     ui.light_off_at = 0;
 }
 
+/* The pile in the chosen order (file message-order: 0 = newest first, the
+ * default, 1 = oldest first). Newest first, a message that arrives while an
+ * older one is read goes on top without moving the reader; at the top it is
+ * shown at once. */
+static void pile_load(void)
+{
+    int before = shown_count;
+    shown_count = model_visible(shown, (int)(sizeof shown / sizeof shown[0]));
+    if (setting("message-order", 0) == 1) return;
+    for (int i = 0, j = shown_count - 1; i < j; i++, j--) {
+        struct message *swap = shown[i];
+        shown[i] = shown[j];
+        shown[j] = swap;
+    }
+    if (before > 0 && shown_count > before) {
+        if (ui.message > 0) ui.message += shown_count - before;
+        else ui.page = 0;
+    }
+}
+
 static void draw_main(void)
 {
     int w = canvas_width(), h = canvas_height(), top = h / 6;
-    shown_count = model_visible(shown, (int)(sizeof shown / sizeof shown[0]));
+    pile_load();
     /* The lower part turns pages, the top band holds the hidden controls. */
     zone(0, top, w / 2, h - top, ACT_BACKWARD, 0);
     zone(w / 2, top, w - w / 2, h - top, ACT_FORWARD, 0);
     zone(0, 0, w / 3, top, ACT_MENU, 0);
     zone(w / 3, 0, w / 3, top, ACT_LIGHT, 0);
     if (shown_count && !ui.had_messages) {
-        /* News: start at the oldest. */
+        /* News: start at the top of the pile. */
         ui.message = ui.page = 0;
         ui.flash = 1;
         signal_light();
@@ -1085,6 +1105,16 @@ static void draw_telegram(void)
             text_fit(T("Textgröße"), MARGIN, y, inner - size_w - 20, row, 36, FONT_SERIF, ALIGN_LEFT);
             choice(names, values, 3, size < 0 || size > 2 ? 1 : size, w - MARGIN - size_w, y + (row - 64) / 2,
                    size_w, 64, ACT_TEXT_SIZE);
+            canvas_fill(0, y + row - 1, w, 1, 110);
+        }
+        {
+            static const char *const names[] = {"Neueste zuerst", "Älteste zuerst"};
+            static const int values[] = {0, 1};
+            int order_w = w > 700 ? 520 : 400;
+            y += row;
+            text_fit(T("Reihenfolge"), MARGIN, y, inner - order_w - 20, row, 36, FONT_SERIF, ALIGN_LEFT);
+            choice(names, values, 2, setting("message-order", 0) == 1, w - MARGIN - order_w, y + (row - 64) / 2,
+                   order_w, 64, ACT_MESSAGE_ORDER);
             canvas_fill(0, y + row - 1, w, 1, 110);
         }
         setting_row(y + row, row, T("Abmelden"), "", ACT_LOGOUT_ASK);
@@ -1671,7 +1701,7 @@ static void reset_begin(void)
 
 static void reset_wipe(void)
 {
-    static const char *const files[] = {"chats", "seen", "comic", "light", "light-signal", "light-off", "text-size", "logged-in", "wizard",
+    static const char *const files[] = {"chats", "seen", "comic", "light", "light-signal", "light-off", "text-size", "message-order", "logged-in", "wizard",
                                         "orientation", "telegram", "setup", "remote", "wifi-status", "wifi-ssid", "wifi-pending", "show-login",
                                         "wifi-open", "language", "reset-pending"};
     const char *directory = getenv("KT_APP_DIR");
@@ -1756,6 +1786,7 @@ static void act(const struct zone *hit)
     case ACT_LIGHT_SIGNAL: set_setting("light-signal", hit->argument); break;
     case ACT_LIGHT_AUTO_OFF: set_setting("light-off", hit->argument); break;
     case ACT_TEXT_SIZE: set_setting("text-size", hit->argument); break;
+    case ACT_MESSAGE_ORDER: set_setting("message-order", hit->argument); ui.message = ui.page = 0; break;
     case ACT_OPEN_CHATS: ui.screen = SCR_CHATS; ui.list_page = 0; listed_count = listed_fixed = 0; ui.search[0] = 0; break;
     case ACT_OPEN_WIFI: wifi_open(); break;
     case ACT_WIFI_SCAN: wifi_scan(); break;
@@ -1999,7 +2030,7 @@ void ui_describe(FILE *out)
     static const char *const auths[] = {"starting", "qr", "password", "ready", "logging-out", "closed", "off"};
     static const char *const steps[] = {"none", "splash", "language", "welcome", "wifi", "telegram", "chats", "guide"};
     /* Not the list of the last drawing: a page of the settings may have changed it since. */
-    shown_count = model_visible(shown, (int)(sizeof shown / sizeof shown[0]));
+    pile_load();
     fprintf(out, "screen=%s wizard=%s auth=%s messages=%d message=%d page=%d pages=%d comic=%d comics=%d "
                  "resetting=%d quit=%d restart=%d orientation=%d language=%d networks=%d notice=%d\n",
             screens[ui.screen], steps[ui.wizard], auths[app.auth], shown_count, ui.message, ui.page, ui.pages,
