@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Runs the TDLib login test on the Kindle; the QR code appears in this terminal.
+# Scan it in Telegram: Settings > Devices > Link Desktop Device.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+set -a; . ./.env; set +a
+exec ssh -t -F ssh_config -o LogLevel=ERROR kindle-wifi \
+  "cd /mnt/us/kindle-telegram && TG_API_ID=$TG_API_ID TG_API_HASH=$TG_API_HASH TG_DB_DIR=/var/local/kindle-telegram/db ./poc-login"

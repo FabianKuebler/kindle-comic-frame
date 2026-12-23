@@ -1,0 +1,21 @@
+.ssh/
+packages/
+toolchains/
+vendor/
+build/
+*.log
+*.core
+__pycache__/
+*.pyc
+.env
+.env.*
+curl.conf
+wifi-psk
+wifi-passphrase
+authorized_keys
+tdlib-db/
+# private notes and the settings of one's own device (see README)
+*.local.md
+ssh_config
+.claude/
+!.env.example

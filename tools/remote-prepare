@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Prepares remote maintenance once, without the Kindle and without a server:
+#   tools/remote-prepare HOST [SSH-PORT [TUNNEL-PORT [ACCOUNT]]]
+# HOST is the name the frame will call (a server started on demand).
+# Writes into build/remote/ (untracked, holds private keys: keep it):
+#   server_host_key(.pub)  the host key every such server must present; the
+#                          frame refuses any other server
+#   kindle-key(.pub)       the frame's key for that server (Dropbear format)
+#   kindle-host-key(.pub)  host key of the SSH server on the Kindle
+#   admin-key(.pub)        the key that may log in to the Kindle
+# SSH-PORT defaults to 443: guest networks rarely let other ports out.
+#   state/                 what tools/remote-install puts on the Kindle
+#   server-setup.sh        run as root on a fresh Debian or Ubuntu server
+#   ssh_config             the host "kindle-remote" for this computer
+# Needs ./dev run ./build-remote first (dropbearkey for this computer).
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+host=${1:?name of the server}; port=${2:-443}; tunnel=${3:-2201}; account=${4:-rahmen}
+out=${KT_REMOTE_OUT:-build/remote}
+mkdir -p "$out/state/remote-home/.ssh"
+chmod 700 "$out"
+[ -f "$out/server_host_key" ] || ssh-keygen -q -t ed25519 -N "" -C "$host" -f "$out/server_host_key"
+if [ ! -f "$out/kindle-key" ]; then
+    # dropbearkey is built in the build image: run it there.
+    ./dev run build/bin/dropbearkey-host -t ed25519 -f "$out/kindle-key" >/dev/null       # writes kindle-key.pub as well
+fi
+[ -f "$out/kindle-host-key" ] || ./dev run build/bin/dropbearkey-host -t ed25519 -f "$out/kindle-host-key" >/dev/null
+[ -f "$out/admin-key" ] || ssh-keygen -q -t ed25519 -N "" -C "kindle maintenance" -f "$out/admin-key"
+cp "$out/kindle-host-key" "$out/state/remote-host-key"
+cp "$out/admin-key.pub" "$out/state/remote-home/.ssh/authorized_keys"
+chmod 600 "$out/state/remote-host-key" "$out/state/remote-home/.ssh/authorized_keys"
+printf 'kindle-remote %s\n' "$(cut -d' ' -f1,2 "$out/kindle-host-key.pub")" > "$out/known_hosts"
+printf '%s %s\n' "$host" "$(cut -d' ' -f1,2 "$out/server_host_key.pub")" >> "$out/known_hosts"
+[ -s "$out/kindle-key.pub" ] || { echo "no public key in $out/kindle-key.pub" >&2; exit 1; }
+cp "$out/kindle-key" "$out/state/remote-key"
+printf '%s\n%s\n%s\n' "$account@$host" "$port" "$tunnel" > "$out/state/remote-server"
+# Dropbear looks the server up by its bare name, whatever the port.
+printf '%s %s\n' "$host" "$(cut -d' ' -f1,2 "$out/server_host_key.pub")" > "$out/state/remote-home/.ssh/known_hosts"
+
+cat > "$out/server-setup.sh" <<S
+#!/bin/sh
+# Makes a fresh Debian or Ubuntu server the frame's maintenance server.
+# Run as root. It holds the server's private host key: do not publish it.
+set -eu
+umask 077
+cat > /etc/ssh/kindle_frame_host_key <<'K'
+$(cat "$out/server_host_key")
+K
+id $account >/dev/null 2>&1 || useradd --create-home --shell /usr/sbin/nologin $account
+mkdir -p /home/$account/.ssh
+cat > /home/$account/.ssh/authorized_keys <<'K'
+restrict,port-forwarding,permitlisten="127.0.0.1:$tunnel" $(cut -d' ' -f1,2 "$out/kindle-key.pub") frame
+K
+chown -R $account: /home/$account/.ssh
+mkdir -p /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/00-kindle-frame.conf <<'K'
+Port $port
+HostKey /etc/ssh/kindle_frame_host_key
+PasswordAuthentication no
+# Key exchange only with a post-quantum part; needs OpenSSH 8.5 or newer
+# on the computer that logs in here.
+KexAlgorithms KEX
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes256-ctr
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
+Match User $account
+    AuthenticationMethods publickey
+    PubkeyAcceptedAlgorithms ssh-ed25519
+    AllowTcpForwarding remote
+    PermitListen 127.0.0.1:$tunnel
+    GatewayPorts no
+    PermitTTY no
+    X11Forwarding no
+    AllowAgentForwarding no
+    ForceCommand /bin/false
+K
+kex=sntrup761x25519-sha512@openssh.com
+ssh -Q kex | grep -qx mlkem768x25519-sha256 && kex=mlkem768x25519-sha256,\$kex
+sed -i "s/^KexAlgorithms KEX\\\$/KexAlgorithms \$kex/" /etc/ssh/sshd_config.d/00-kindle-frame.conf
+grep -q '^Include /etc/ssh/sshd_config.d' /etc/ssh/sshd_config ||
+    sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+sshd -t
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd
+fi
+echo "ready: the frame opens 127.0.0.1:$tunnel here once it is switched on and online"
+S
+chmod 700 "$out/server-setup.sh"
+
+cat > "$out/ssh_config" <<S
+# Append to the project's ssh_config:  ssh -F ssh_config kindle-remote
+Host kindle-update-server
+    HostName $host
+    Port $port
+    User root
+    HostKeyAlias $host
+    UserKnownHostsFile ./$out/known_hosts
+    StrictHostKeyChecking yes
+
+Host kindle-remote
+    HostName 127.0.0.1
+    Port $tunnel
+    User root
+    IdentityFile ./$out/admin-key
+    IdentitiesOnly yes
+    HostKeyAlias kindle-remote
+    UserKnownHostsFile ./$out/known_hosts
+    StrictHostKeyChecking yes
+    ProxyJump kindle-update-server
+S
+echo "prepared in $out/ for $account@$host:$port, tunnel port $tunnel"

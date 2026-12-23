@@ -1,0 +1,911 @@
+#!/usr/bin/env python3
+"""Tests of the frame's behaviour, run against the host build without TDLib:
+
+    ./dev run ./build-app && tests/run
+
+Each test starts build/bin/kindle-telegram-host with the invented recording
+tests/fixture.jsonl, a fresh state directory and a list of taps, and reads
+the state the app prints at the end (KT_DUMP). Canvas coordinates are those
+of the landscape screen, 1024x758.
+"""
+import json
+import os
+import time
+import subprocess
+import tempfile
+import unittest
+import warnings
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BINARY = ROOT / "build/bin/kindle-telegram-host"
+
+NEXT, BACK, CLOSE, MENU = "tap 900 600", "tap 100 600", "tap 980 40", "tap 60 40"
+# The six rows of the settings page, and the switch on the Telegram page.
+ROW_TELEGRAM, ROW_WIFI, ROW_LIGHT, ROW_ORIENTATION, ROW_LANGUAGE, ROW_RESET = (
+    "tap 500 143", "tap 500 253", "tap 500 363", "tap 500 473", "tap 500 583", "tap 500 693")
+TELEGRAM_OFF, TELEGRAM_ON = "tap 771 143", "tap 921 143"
+TICKED = "200 1 0\n100 1 0\n"      # Anna and Saved Messages, everything
+
+
+class Frame:
+    """One state directory; every run() is a start of the app."""
+
+    def __init__(self, setup=True, chats=TICKED, seen="0", comics=3, **files):
+        self.directory = tempfile.TemporaryDirectory()
+        self.state = Path(self.directory.name, "state")
+        self.comics = Path(self.directory.name, "comics")
+        self.state.mkdir()
+        self.comics.mkdir()
+        for index in range(comics):
+            # Any picture will do: the smallest font-free asset is a 1x1 PNG.
+            Path(self.comics, f"{index:04d}.png").write_bytes(PIXEL)
+        if setup:
+            files["setup"] = "1"
+        if chats is not None:
+            files["chats"] = chats
+        if seen is not None:
+            files["seen"] = seen
+        # Stands in for the script that makes the Kindle forget its networks.
+        script = Path(self.directory.name, "wifi-reset.sh")
+        script.write_text(f"#!/bin/sh\n: > '{self.directory.name}/wifi-was-reset'\n")
+        script.chmod(0o755)
+        for name, value in files.items():
+            Path(self.state, name.replace("_", "-")).write_text(f"{value}\n" if not value.endswith("\n") else value)
+
+    def run(self, *actions, resume=False, replay="fixture.jsonl"):
+        # A start in the middle of the assistant goes on at its page; the
+        # tests begin every run at the first page unless they ask for that.
+        if not resume:
+            Path(self.state, "wizard").unlink(missing_ok=True)
+        environment = dict(os.environ, KT_REPLAY=str(ROOT / "tests" / replay), KT_STATE_DIR=str(self.state),
+                           KT_COMICS_DIR=str(self.comics), KT_FONT_DIR=str(ROOT / "assets/fonts"),
+                           KT_APP_DIR=str(self.directory.name), KT_FILES_DIR=str(self.directory.name),
+                           KT_CANVAS_PGM=str(Path(self.directory.name, "out.pgm")), KT_DUMP="1",
+                           KT_REQUESTS=str(Path(self.directory.name, "requests")),
+                           KT_SIGNAL=str(Path(self.directory.name, "signal")),
+                           KT_LIGHT=str(Path(self.directory.name, "light-now")),
+                           KT_WIFI_SCAN=str(Path(self.directory.name, "scan")),
+                           TG_DB_DIR=str(Path(self.directory.name, "database")),
+                           TG_FILES_DIR=str(Path(self.directory.name, "photos")),
+                           KT_ACTIONS=";".join(actions))
+        result = subprocess.run([str(BINARY)], env=environment, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stderr
+        lines = result.stdout.splitlines()
+        state = dict(item.split("=", 1) for item in lines[0].split())
+        state["texts"] = [line.split("text=", 1)[1] for line in lines[1:] if line.startswith("message ")]
+        return state
+
+    def file(self, name):
+        path = Path(self.state, name)
+        return path.read_text().strip() if path.exists() else None
+
+    def feed(self, *updates):
+        """The action that hands these TDLib objects to the running frame."""
+        self.feeds = getattr(self, "feeds", 0) + 1
+        path = Path(self.directory.name, f"feed-{self.feeds}.jsonl")
+        path.write_text("".join(json.dumps(update) + "\n" for update in updates))
+        return f"feed {path}"
+
+    def lamp(self):
+        path = Path(self.directory.name, "light-now")
+        return int(path.read_text()) if path.exists() else 0
+
+    def dark(self):
+        Path(self.directory.name, "light-now").unlink(missing_ok=True)
+
+    def wifi_result(self, word):
+        """A stand-in for wifi-apply.sh that reports this word."""
+        script = Path(self.directory.name, "wifi-apply.sh")
+        script.write_text(f"#!/bin/sh\necho {word} > \"$KT_STATE_DIR/wifi-status\"\n")
+        script.chmod(0o755)
+
+    def scan(self, *lines):
+        Path(self.directory.name, "scan").write_text("".join(line + "\n" for line in lines))
+
+    def wifi_was_reset(self):
+        return Path(self.directory.name, "wifi-was-reset").exists()
+
+    def requests(self):
+        path = Path(self.directory.name, "requests")
+        return path.read_text() if path.exists() else ""
+
+
+# A white 1x1 PNG.
+PIXEL = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108000000003a7e9b55"
+                      "0000000a49444154789c63f80f00010101001b b6ee56".replace(" ", "")
+                      + "0000000049454e44ae426082")
+
+
+class Pile(unittest.TestCase):
+    def test_incoming_messages_oldest_first(self):
+        state = Frame().run()
+        self.assertEqual(state["screen"], "main")
+        self.assertEqual(state["texts"][:3], ["Hallo vom Berg", "Notiz an mich", "\U0001F44D"])
+        self.assertEqual(state["messages"], "5")       # + photo and the long text
+        self.assertEqual(state["message"], "0")
+
+    def test_own_messages_only_from_saved_messages(self):
+        texts = Frame().run()["texts"]
+        self.assertNotIn("Antwort vom Handy", texts)
+        self.assertIn("Notiz an mich", texts)
+
+    def test_unticked_chat_and_service_messages_stay_away(self):
+        texts = Frame().run()["texts"]
+        self.assertNotIn("Gruppe ohne Haken", texts)
+        self.assertEqual(len(texts), 5)
+
+    def test_photos_only(self):
+        state = Frame(chats="200 2 0\n").run()
+        self.assertEqual(state["messages"], "1")
+
+    def test_dismissed_messages_stay_away(self):
+        self.assertEqual(Frame(seen="1030").run()["messages"], "2")
+        self.assertEqual(Frame(seen="5000").run()["messages"], "0")
+
+    def test_messages_from_before_the_tick_stay_away(self):
+        self.assertEqual(Frame(chats="200 1 1045\n").run()["messages"], "2")
+
+    def test_paging_forward_and_back(self):
+        frame = Frame()
+        self.assertEqual(frame.run(NEXT)["message"], "1")
+        self.assertEqual(frame.run(NEXT, NEXT, BACK)["message"], "1")
+        self.assertEqual(frame.run(BACK)["message"], "0")
+
+    def test_long_text_has_pages_and_back_lands_on_the_last(self):
+        frame = Frame()
+        state = frame.run(NEXT, NEXT, NEXT, NEXT)
+        self.assertEqual(state["message"], "4")
+        self.assertGreater(int(state["pages"]), 1)
+        self.assertEqual(state["page"], "0")
+        self.assertEqual(frame.run(NEXT, NEXT, NEXT, NEXT, NEXT)["page"], "1")
+        many = [NEXT] * 60
+        state = frame.run(*many)
+        self.assertEqual(state["message"], "4")         # forward never closes the pile
+        self.assertEqual(int(state["page"]), int(state["pages"]) - 1)
+        self.assertEqual(state["messages"], "5")
+
+    def test_cross_dismisses_for_good(self):
+        frame = Frame()
+        state = frame.run(CLOSE)
+        self.assertEqual(state["messages"], "0")
+        self.assertGreaterEqual(int(frame.file("seen")), 1070)
+        self.assertEqual(frame.run()["messages"], "0")  # also after a new start
+
+    def test_photo_is_requested(self):
+        frame = Frame()
+        frame.run(NEXT, NEXT, NEXT)
+        self.assertIn("downloadFile", frame.requests())
+
+
+class Comics(unittest.TestCase):
+    def test_comics_when_nothing_is_new(self):
+        state = Frame(seen="5000").run()
+        self.assertEqual((state["screen"], state["messages"], state["comics"], state["comic"]),
+                         ("main", "0", "3", "0"))
+
+    def test_turning_wraps_around(self):
+        frame = Frame(seen="5000")
+        self.assertEqual(frame.run(NEXT)["comic"], "1")
+        self.assertEqual(frame.run(BACK)["comic"], "2")
+        self.assertEqual(frame.run(NEXT, NEXT, NEXT)["comic"], "0")
+
+    def test_page_is_remembered(self):
+        frame = Frame(seen="5000")
+        frame.run(NEXT, NEXT, "wait 11")
+        self.assertEqual(frame.file("comic"), "2")
+        self.assertEqual(frame.run()["comic"], "2")
+
+    def test_no_comics_at_all(self):
+        state = Frame(seen="5000", comics=0).run(NEXT, BACK)
+        self.assertEqual((state["screen"], state["comics"]), ("main", "0"))
+
+
+class Settings(unittest.TestCase):
+    def test_remote_maintenance_has_no_row_without_a_server(self):
+        frame = Frame(seen="5000")
+        self.assertEqual(frame.run(MENU, ROW_RESET)["screen"], "confirm-reset")
+        self.assertIsNone(frame.file("remote"))
+
+    def test_remote_maintenance_is_off_until_confirmed(self):
+        # With a server the page has seven rows: the sixth is the switch.
+        frame = Frame(seen="5000", remote_server="rahmen@wartung.example\n22\n2201\n")
+        self.assertEqual(frame.run(MENU, "tap 921 610")["screen"], "confirm-remote")
+        self.assertIsNone(frame.file("remote"))
+        self.assertEqual(frame.run(MENU, "tap 921 610", "tap 340 520")["screen"], "menu")      # "Abbrechen"
+        self.assertIsNone(frame.file("remote"))
+        self.assertEqual(frame.run(MENU, "tap 921 610", "tap 680 520")["screen"], "menu")
+        self.assertEqual(frame.file("remote"), "1")
+        frame.run(MENU, "tap 771 610")                                         # off needs no question
+        self.assertEqual(frame.file("remote"), "0")
+        self.assertEqual(frame.run(MENU, "tap 500 705")["screen"], "confirm-reset")    # the seventh row
+
+    def test_a_reset_switches_remote_maintenance_off_and_keeps_the_server(self):
+        frame = Frame(seen="5000", remote_server="rahmen@wartung.example\n22\n2201\n", remote="1")
+        frame.run(MENU, "tap 500 705", "tap 680 520", "wait 1")
+        frame.run("wait 30")        # no answer from Telegram: wiped after a while
+        self.assertIsNone(frame.file("remote"))
+        self.assertIsNotNone(frame.file("remote-server"))
+
+    def test_menu_and_back(self):
+        frame = Frame(seen="5000")
+        self.assertEqual(frame.run(MENU)["screen"], "menu")
+        self.assertEqual(frame.run(MENU, "tap 40 40")["screen"], "main")
+
+    def test_settings_close_by_themselves(self):
+        self.assertEqual(Frame(seen="5000").run(MENU, "wait 200")["screen"], "main")
+
+    def test_orientation_turns_and_is_saved(self):
+        frame = Frame(seen="5000")
+        self.assertEqual(frame.run()["orientation"], "3")       # landscape by default
+        state = frame.run(MENU, ROW_ORIENTATION)
+        self.assertEqual(state["orientation"], "1")             # upside down; never upright
+        self.assertEqual(frame.file("orientation"), "1")
+        self.assertEqual(frame.run(MENU, ROW_ORIENTATION)["orientation"], "3")    # and back
+
+    def test_an_upright_setting_from_before_is_ignored(self):
+        self.assertEqual(Frame(seen="5000", orientation="0").run()["orientation"], "3")
+
+    def test_telegram_off_restarts_without_client(self):
+        frame = Frame(seen="5000")
+        state = frame.run(MENU, ROW_TELEGRAM, TELEGRAM_OFF)    # then "Aus"
+        self.assertEqual((state["quit"], state["restart"]), ("1", "1"))
+        self.assertEqual(frame.file("telegram"), "0")
+        state = frame.run()
+        self.assertEqual((state["auth"], state["screen"], state["messages"]), ("off", "main", "0"))
+
+    def test_telegram_on_again(self):
+        frame = Frame(seen="5000", telegram="0")
+        state = frame.run(MENU, ROW_TELEGRAM, TELEGRAM_ON)
+        self.assertEqual(state["restart"], "1")
+        self.assertEqual(frame.file("telegram"), "1")
+        self.assertEqual(frame.run()["auth"], "ready")
+
+    def test_same_choice_does_nothing(self):
+        frame = Frame(seen="5000")
+        state = frame.run(MENU, ROW_TELEGRAM, TELEGRAM_ON)
+        self.assertEqual((state["quit"], state["screen"]), ("0", "telegram"))
+
+
+class Reset(unittest.TestCase):
+    def reset(self, frame, *more):
+        # Then the dark key of the dialog.
+        return frame.run(MENU, ROW_RESET, "tap 650 500", *more)
+
+    def test_cancel(self):
+        frame = Frame()
+        state = frame.run(MENU, ROW_RESET, "tap 350 500")
+        self.assertEqual((state["screen"], state["resetting"]), ("menu", "0"))
+        self.assertIsNotNone(frame.file("chats"))
+
+    def test_logs_out_then_wipes(self):
+        frame = Frame(light="12", orientation="1", wifi_ssid="Heimnetz")
+        state = self.reset(frame, "wait 1")
+        self.assertEqual(state["resetting"], "1")
+        self.assertIn("logOut", frame.requests())
+        self.assertFalse(frame.wifi_was_reset())
+        self.assertIsNotNone(frame.file("reset-pending"))
+        # No answer from Telegram (as without network): wiped after a while.
+        state = self.reset(frame, "wait 30")
+        self.assertEqual((state["quit"], state["restart"]), ("1", "1"))
+        for name in ("chats", "seen", "setup", "light", "orientation", "reset-pending", "telegram",
+                     "wifi-ssid", "language"):
+            self.assertIsNone(frame.file(name), name)
+        self.assertTrue(frame.wifi_was_reset())                 # the Kindle's networks go too
+
+    def test_interrupted_reset_goes_on_after_a_start(self):
+        frame = Frame(reset_pending="1")
+        state = frame.run("wait 30")
+        self.assertEqual(state["restart"], "1")
+        self.assertIsNone(frame.file("setup"))
+
+    def test_reset_with_telegram_off_switches_it_on_first(self):
+        frame = Frame(telegram="0")
+        state = self.reset(frame)
+        self.assertEqual(state["restart"], "1")
+        self.assertEqual(frame.file("telegram"), "1")
+        self.assertEqual(frame.file("reset-pending"), "1")
+
+    def test_after_the_reset_the_assistant_comes(self):
+        frame = Frame(setup=False, chats=None, seen=None)
+        self.assertEqual(frame.run()["screen"], "splash")           # the picture, until someone taps
+
+
+class Assistant(unittest.TestCase):
+    # The welcome page: a language key, then "next" (the same spot as "skip").
+    START, SKIP, BACK_KEY = "tap 850 700", "tap 850 700", "tap 60 40"
+    # A new frame shows only the picture; a tap anywhere starts the assistant.
+    WAKE = "tap 500 400"
+    GERMAN, ENGLISH = f"{WAKE}; tap 512 326; tap 850 700", f"{WAKE}; tap 512 404; tap 850 700"
+
+    def fresh(self, **files):
+        return Frame(setup=False, chats=None, seen=None, **files)
+
+    def test_steps_with_telegram(self):
+        frame = self.fresh()
+        self.assertEqual(frame.run()["wizard"], "splash")
+        self.assertEqual(frame.run(self.WAKE)["wizard"], "language")
+        self.assertEqual(frame.run(self.GERMAN)["screen"], "welcome")
+        self.assertEqual(frame.run(self.GERMAN, self.START)["screen"], "wifi")
+        state = frame.run(self.GERMAN, self.START, self.SKIP)       # the recording is logged in
+        self.assertEqual((state["screen"], state["wizard"]), ("chats", "chats"))
+        state = frame.run(self.GERMAN, self.START, self.SKIP, "tap 500 261", "tap 880 710")
+        self.assertEqual(state["screen"], "guide")
+        self.assertTrue(frame.file("chats").startswith("200 1 "))
+        self.assertIsNone(frame.file("setup"))                      # not done until the last page
+        state = frame.run(self.GERMAN, self.START, self.SKIP, "tap 880 710", "tap 850 700")
+        self.assertEqual((state["screen"], state["wizard"]), ("main", "none"))
+        self.assertEqual(frame.file("setup"), "1")
+        self.assertEqual(frame.run()["screen"], "main")
+
+    def test_a_frame_set_up_before_stays_german(self):
+        self.assertEqual(Frame(seen="5000").run()["language"], "0")
+
+    def test_the_chat_list_can_be_searched(self):
+        frame = Frame(seen="5000")
+        chats = (MENU, ROW_TELEGRAM, "tap 500 253")
+        # w a n on the keyboard, then OK: only "Wandergruppe" is left, in the first row
+        search = (*chats, "tap 500 120", "tap 144 489", "tap 52 564", "tap 650 639", "tap 880 714")
+        self.assertEqual(frame.run(*search)["screen"], "chats")
+        frame.run(*search, "tap 500 190")
+        self.assertIn("300 1 ", frame.file("chats"))
+
+    def test_saved_messages_come_first(self):
+        frame = Frame(seen="5000")
+        frame.run(MENU, ROW_TELEGRAM, "tap 500 253", "tap 921 190")     # "Fotos" on the switch of the first row
+        self.assertIn("100 2 ", frame.file("chats"))               # was "all", now "photos only"
+
+    def test_chats_that_arrive_while_the_list_is_open_are_sorted_in_until_it_is_used(self):
+        # Right after the login the chats come in batches (seen on the
+        # device: Saved Messages stood in the third row).
+        late = {"@type": "updateNewChat", "chat": {"id": 400, "title": "Zuletzt gekommen", "positions": [
+            {"list": {"@type": "chatListMain"}, "order": "99"}]}}
+        frame = Frame(seen="5000", chats="")
+        chats = (MENU, ROW_TELEGRAM, "tap 500 253")
+        frame.run(*chats, frame.feed(late), "wait 1", "tap 761 260")       # second row, below Saved Messages
+        self.assertEqual(frame.file("chats").split()[:1], ["400"])
+        # Once a row was tapped nothing moves any more: the newcomer goes to the end.
+        frame = Frame(seen="5000", chats="")
+        frame.run(*chats, "tap 761 330", "tap 596 330", frame.feed(late), "wait 1", "tap 761 260")
+        self.assertEqual(frame.file("chats").split()[:1], ["200"])
+
+    def test_a_chat_unticked_by_mistake_keeps_its_messages(self):
+        # Ticked again it counts from when it was ticked first, and its
+        # messages are asked for anew (the replay cannot answer that).
+        frame = Frame()
+        frame.run(MENU, ROW_TELEGRAM, "tap 500 253", "tap 300 260", "tap 300 260")
+        self.assertIn("200 1 0", frame.file("chats"))
+        self.assertIn('"chat_id":200', frame.requests().replace(" ", "").split("getChatHistory")[-1])
+
+    def test_the_keys_of_a_chat_row(self):
+        frame = Frame(seen="5000", chats="")
+        chats = (MENU, ROW_TELEGRAM, "tap 500 253")
+        frame.run(*chats, "tap 921 260")                            # "Fotos" of the second row: Anna
+        self.assertEqual(frame.file("chats").split()[:2], ["200", "2"])
+        frame.run(*chats, "tap 761 260")                            # her key "Alles"
+        self.assertEqual(frame.file("chats").split()[:2], ["200", "1"])
+        frame.run(*chats, "tap 761 260")                            # the lit key again: nothing changes
+        self.assertEqual(frame.file("chats").split()[:2], ["200", "1"])
+        frame.run(*chats, "tap 596 260")                            # "Aus"
+        self.assertEqual(frame.file("chats"), "")
+        frame.run(*chats, "tap 300 260")                            # the name: on, everything
+        self.assertEqual(frame.file("chats").split()[:2], ["200", "1"])
+
+    def test_the_assistant_goes_on_after_a_restart(self):
+        frame = self.fresh()
+        self.assertEqual(frame.run(self.GERMAN, self.START)["wizard"], "wifi")
+        self.assertEqual(frame.run(resume=True)["wizard"], "wifi")
+        self.assertEqual(frame.run(self.SKIP, self.BACK_KEY, resume=True)["wizard"], "wifi")
+
+    def test_a_new_frame_greets_in_french(self):
+        frame = self.fresh()
+        self.assertEqual(frame.run()["language"], "2")
+        self.assertIsNone(frame.file("language"))                   # nothing chosen yet
+        state = frame.run(self.WAKE, self.SKIP)                     # "next" without choosing
+        self.assertEqual((state["screen"], state["language"]), ("welcome", "2"))
+
+    def test_choosing_a_language_stays_on_the_page(self):
+        frame = self.fresh()
+        state = frame.run(self.WAKE, "tap 512 404")
+        self.assertEqual((state["screen"], state["language"]), ("language", "1"))
+        state = frame.run(self.WAKE, "tap 512 326")
+        self.assertEqual((state["screen"], state["language"]), ("language", "0"))
+
+    def test_language_is_chosen_first_and_kept(self):
+        frame = self.fresh()
+        state = frame.run(self.ENGLISH)
+        self.assertEqual((state["screen"], state["language"]), ("welcome", "1"))
+        self.assertEqual(frame.file("language"), "1")
+        self.assertEqual(frame.run()["language"], "1")
+
+    def test_assistant_does_not_time_out(self):
+        self.assertEqual(self.fresh().run(self.GERMAN, self.START, "wait 400")["screen"], "wifi")
+
+    def test_without_telegram(self):
+        frame = self.fresh(telegram="0")
+        state = frame.run(self.GERMAN, self.START, self.SKIP)
+        self.assertEqual(state["screen"], "guide")
+        state = frame.run(self.GERMAN, self.START, self.SKIP, "tap 850 700")
+        self.assertEqual((state["screen"], state["auth"], state["quit"]), ("main", "off", "0"))
+
+    def test_every_step_can_be_taken_back(self):
+        frame = self.fresh()
+        chats = (self.GERMAN, self.START, self.SKIP)
+        self.assertEqual(frame.run(*chats, self.BACK_KEY)["wizard"], "wifi")
+        self.assertEqual(frame.run(*chats, self.BACK_KEY, self.BACK_KEY)["wizard"], "welcome")
+        self.assertEqual(frame.run(*chats, self.BACK_KEY, self.BACK_KEY, self.BACK_KEY)["wizard"], "language")
+        self.assertEqual(frame.run(*chats, "tap 880 710", self.BACK_KEY)["wizard"], "chats")   # from the guide
+
+    def test_first_start_shows_nothing_old(self):
+        frame = self.fresh()
+        frame.run()
+        self.assertGreater(int(frame.file("seen")), 1_700_000_000)
+
+
+class TelegramPage(unittest.TestCase):
+    def test_chats_are_reached_through_telegram_and_back(self):
+        frame = Frame(seen="5000")
+        state = frame.run(MENU, ROW_TELEGRAM, "tap 500 253")        # the row "Chats"
+        self.assertEqual(state["screen"], "chats")
+        state = frame.run(MENU, ROW_TELEGRAM, "tap 500 253", "tap 60 40")
+        self.assertEqual(state["screen"], "telegram")
+        state = frame.run(MENU, ROW_TELEGRAM, "tap 500 253", "tap 60 40", "tap 60 40")
+        self.assertEqual(state["screen"], "menu")
+
+    def test_switching_on_leads_to_the_login_and_on_to_the_page(self):
+        frame = Frame(seen="5000", telegram="0")
+        frame.run(MENU, ROW_TELEGRAM, TELEGRAM_ON)
+        self.assertEqual(frame.file("show-login"), "1")
+        # The recording is logged in already: the login page hands on at once.
+        self.assertEqual(frame.run()["screen"], "telegram")
+        self.assertIsNone(frame.file("show-login"))
+        self.assertEqual(frame.run()["screen"], "main")
+
+    def test_logging_out_asks_first(self):
+        frame = Frame(seen="5000")
+        self.assertEqual(frame.run(MENU, ROW_TELEGRAM, "tap 500 473")["screen"], "confirm-logout")
+
+    def test_the_text_size_is_saved(self):
+        frame = Frame(seen="5000")
+        frame.run(MENU, ROW_TELEGRAM, "tap 921 363")                # "Groß", the right third of the switch
+        self.assertEqual(frame.file("text-size"), "2")
+        frame.run(MENU, ROW_TELEGRAM, "tap 621 363")                # "Klein"
+        self.assertEqual(frame.file("text-size"), "0")
+
+
+class Language(unittest.TestCase):
+    def test_change_in_the_settings(self):
+        frame = Frame(seen="5000")
+        state = frame.run(MENU, ROW_LANGUAGE, "tap 512 156")        # the first of five: Français
+        self.assertEqual((state["screen"], state["language"]), ("menu", "2"))
+        self.assertEqual(frame.file("language"), "2")
+
+    def test_every_language_draws_every_page(self):
+        for language in range(5):
+            frame = Frame(seen="5000", language=str(language))
+            for taps in ((), (MENU,), (MENU, ROW_WIFI), (MENU, ROW_TELEGRAM), (MENU, ROW_RESET),
+                         (MENU, ROW_LANGUAGE), (MENU, ROW_LIGHT)):
+                self.assertEqual(frame.run(*taps)["language"], str(language))
+
+
+class Wifi(unittest.TestCase):
+    FIRST, SECOND = "tap 500 200", "tap 500 280"
+
+    def frame(self):
+        frame = Frame(seen="5000")
+        return frame
+
+    def test_networks_in_reach_are_listed(self):
+        frame = self.frame()
+        # The page asks for a new scan when it opens; the list comes after.
+        state = frame.run(MENU, ROW_WIFI)
+        self.assertEqual((state["screen"], state["networks"]), ("wifi", "0"))
+
+    def test_secured_network_asks_for_the_password(self):
+        frame = self.frame()
+        frame.run(MENU, ROW_WIFI)
+        # Written after the page opened, as the scan script would.
+        state = self.with_scan(frame, self.FIRST)
+        self.assertEqual(state["screen"], "edit")
+        self.assertEqual(frame.file("wifi-pending"), "Heimnetz")
+        self.assertIsNone(frame.file("wifi-open"))
+
+    def test_open_network_connects_at_once(self):
+        frame = self.frame()
+        state = self.with_scan(frame, self.SECOND)
+        self.assertEqual(state["screen"], "wifi")
+        self.assertEqual(frame.file("wifi-pending"), "Café Gast")
+        self.assertIsNone(frame.file("wifi-ssid"))                  # only once it connects
+        self.assertEqual(frame.file("wifi-open"), "1")
+        self.assertEqual(frame.file("wifi-status"), "connecting")
+
+    PASSWORD = ("tap 52 489",) * 8                      # eight times "q"
+    OK = "tap 880 714"
+
+    def test_a_password_that_fails_comes_back_to_the_password_page(self):
+        frame = self.frame()
+        frame.wifi_result("failed")
+        state = self.with_scan(frame, self.FIRST, *self.PASSWORD, self.OK, "pause 400")
+        self.assertEqual(state["screen"], "edit")
+        self.assertIsNone(frame.file("wifi-ssid"))
+
+    def test_a_password_that_connects_stays_on_the_list(self):
+        frame = self.frame()
+        frame.wifi_result("connected")
+        state = self.with_scan(frame, self.FIRST, *self.PASSWORD, self.OK, "pause 400")
+        self.assertEqual(state["screen"], "wifi")
+
+    def test_a_short_password_is_not_taken(self):
+        frame = self.frame()
+        frame.wifi_result("connected")
+        state = self.with_scan(frame, self.FIRST, *self.PASSWORD[:7], self.OK)
+        self.assertEqual(state["screen"], "edit")
+
+    def with_scan(self, frame, tap, *more):
+        # A stand-in scan script: the real one needs the Kindle's wpa_cli.
+        script = Path(frame.directory.name, "wifi-scan.sh")
+        script.write_text("#!/bin/sh\nprintf -- '-50\\t1\\tHeimnetz\\n-70\\t0\\tCafé Gast\\n' > \"$KT_WIFI_SCAN\"\n")
+        script.chmod(0o755)
+        return frame.run(MENU, ROW_WIFI, "wait 1", tap, *more)
+
+
+def text_message(identifier, text, chat=200, date=9000):
+    return {"@type": "updateNewMessage",
+            "message": {"id": identifier, "chat_id": chat, "date": date, "is_outgoing": False,
+                        "sender_id": {"@type": "messageSenderUser", "user_id": chat},
+                        "content": {"@type": "messageText", "text": {"text": text}}}}
+
+
+class WhileRunning(unittest.TestCase):
+    """Updates that come after the frame has drawn and been tapped."""
+
+    def test_a_message_after_the_pile_was_dismissed(self):
+        frame = Frame(light="7")
+        state = frame.run(CLOSE, frame.feed(text_message(50, "Neu")), "wait 1")
+        self.assertEqual((state["messages"], state["message"], state["texts"]), ("1", "0", ["Neu"]))
+        self.assertEqual(frame.lamp(), 7)
+
+    def test_a_newcomer_does_not_move_the_reader(self):
+        frame = Frame()
+        before = frame.run(NEXT, NEXT)
+        state = frame.run(NEXT, NEXT, frame.feed(text_message(50, "Neu")), "wait 1")
+        self.assertEqual(state["message"], before["message"])
+        self.assertEqual(int(state["messages"]), int(before["messages"]) + 1)
+
+    def test_the_sender_deletes_the_only_message(self):
+        frame = Frame(seen="5000", light="7")
+        new = frame.feed(text_message(50, "Neu"))
+        gone = frame.feed({"@type": "updateDeleteMessages", "chat_id": 200, "message_ids": [50],
+                           "is_permanent": True})
+        state = frame.run(new, "wait 1", gone, "wait 1")
+        self.assertEqual(state["messages"], "0")
+        self.assertEqual(frame.lamp(), 0)                           # nothing left to signal
+
+    def test_a_very_long_text_is_kept_whole(self):
+        frame = Frame(seen="5000")
+        text = "Ж" * 4096
+        state = frame.run(frame.feed(text_message(50, text)), "wait 1")
+        self.assertEqual(state["texts"], [text])
+
+    def test_a_message_of_another_chat_is_ignored(self):
+        frame = Frame(seen="5000")
+        state = frame.run(frame.feed(text_message(50, "Fremd", chat=300)), "wait 1")
+        self.assertEqual(state["messages"], "0")
+
+
+class Lighting(unittest.TestCase):
+    LAMP = "tap 512 40"                                 # the hidden key at the top centre
+    PAGE = (MENU, ROW_LIGHT)
+
+    def test_messages_switch_the_light_on_until_they_are_dismissed(self):
+        frame = Frame(light="7")
+        frame.run()
+        self.assertEqual(frame.lamp(), 7)
+        frame.run("wait 4000")                                      # it stays, however long
+        self.assertEqual(frame.lamp(), 7)
+        frame.run(CLOSE)
+        self.assertEqual(frame.lamp(), 0)
+
+    def test_the_signal_goes_out_when_the_pile_empties_without_the_cross(self):
+        frame = Frame(light="7")
+        chats = (MENU, ROW_TELEGRAM, "tap 500 253")
+        frame.run(*chats, "tap 300 190", "tap 300 260", "tap 60 40", "tap 60 40", "tap 60 40")  # both unticked
+        self.assertEqual(frame.lamp(), 0)
+
+    def test_the_signal_goes_out_with_telegram(self):
+        frame = Frame(light="7")
+        frame.run(MENU, ROW_TELEGRAM, TELEGRAM_OFF)
+        frame.run()
+        self.assertEqual(frame.lamp(), 0)
+
+    def test_no_signal_when_it_is_switched_off(self):
+        frame = Frame(light="7", light_signal="0")
+        frame.run()
+        self.assertEqual(frame.lamp(), 0)
+
+    def test_by_hand_on_and_off(self):
+        frame = Frame(seen="5000", light="7")
+        frame.run(self.LAMP)
+        self.assertEqual(frame.lamp(), 7)
+        frame.run(self.LAMP)                                        # a new start finds it lit
+        self.assertEqual(frame.lamp(), 0)
+
+    def test_by_hand_it_goes_out_after_the_chosen_time(self):
+        frame = Frame(seen="5000", light="7", light_off="30")
+        frame.run(self.LAMP, "wait 20")
+        self.assertEqual(frame.lamp(), 7)
+        frame.run(self.LAMP, self.LAMP, "wait 31")                  # off, on again, then the time passes
+        self.assertEqual(frame.lamp(), 0)
+
+    def test_never_means_never(self):
+        frame = Frame(seen="5000", light="7")
+        frame.run(self.LAMP, "wait 4000")
+        self.assertEqual(frame.lamp(), 7)
+
+    def test_the_settings_are_lit_and_dark_again_afterwards(self):
+        frame = Frame(seen="5000", light="7")
+        frame.run(MENU, "wait 1")
+        self.assertEqual(frame.lamp(), 7)
+        frame.dark()                                                # the run above ended inside the settings
+        frame.run(MENU, "wait 1", MENU, "wait 1")                   # "back" sits where the menu key is
+        self.assertEqual(frame.lamp(), 0)
+
+    def test_the_assistant_is_lit_from_the_first_tap_to_its_end(self):
+        frame = Frame(setup=False, chats=None, seen=None)
+        frame.run("wait 1")
+        self.assertEqual(frame.lamp(), 0)                           # the picture in the wrapping stays dark
+        frame.run("tap 500 400", "wait 1")
+        self.assertEqual(frame.lamp(), 10)                          # the level of a new frame
+        frame.dark()
+        frame.run("wait 1", resume=True)                            # a restart in the middle: lit again
+        self.assertEqual(frame.lamp(), 10)
+        frame.dark()
+        # Deutsch, next, next, skip Wi-Fi, without Telegram, the guide's last key: comics, dark.
+        state = frame.run("tap 512 326", "tap 850 700", "tap 850 700", "tap 850 700", "tap 850 700",
+                          "tap 850 700", "wait 1", resume=True)
+        self.assertEqual((state["screen"], state["wizard"], frame.lamp()), ("main", "none", 0))
+
+    def test_a_light_that_was_on_stays_on_after_the_settings(self):
+        frame = Frame(seen="5000", light="7")
+        frame.run(self.LAMP, MENU, "wait 1", MENU, "wait 1")
+        self.assertEqual(frame.lamp(), 7)
+
+    def test_the_level_follows_the_keys(self):
+        frame = Frame(seen="5000", light="7")
+        frame.run(*self.PAGE, "wait 1", "tap 941 180")              # plus
+        self.assertEqual((frame.lamp(), frame.file("light")), (8, "8"))
+
+
+class Scripts(unittest.TestCase):
+    """The device scripts, with stand-ins for the Kindle's commands on PATH."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.state, self.bin = self.root / "state", self.root / "bin"
+        self.state.mkdir()
+        self.bin.mkdir()
+        self.calls = self.root / "calls"
+        self.calls.write_text("")
+        self.command("lipc-set-prop", 'echo "set $*" >> "$CALLS"')
+        self.command("lipc-hash-prop", 'echo "hash $*: $(cat)" >> "$CALLS"')
+        self.command("lipc-get-prop", 'cat "$ROOT/wifi-state" 2>/dev/null')
+        self.command("wpa_passphrase", f'echo "	psk={"ab" * 32}"')
+        self.command("killall", 'echo "killall $*" >> "$CALLS"')
+        self.command("wpa_cli", 'echo "ssid=$(cat "$ROOT/wifi-on" 2>/dev/null)"')
+        self.command("sleep", ":")
+
+    def command(self, name, body):
+        path = self.bin / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def script(self, name, **extra):
+        environment = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", ROOT=str(self.root),
+                           CALLS=str(self.calls), KT_STATE_DIR=str(self.state),
+                           KT_PASSPHRASE=str(self.root / "passphrase"), KT_LOG=str(self.root / "log"),
+                           KT_ALIVE=str(self.root / "alive"), KT_WIFI_BUSY=str(self.root / "busy"),
+                           KT_SSH_CLIENT="dbclient", KT_SSH_SERVER="dropbear",
+                           KT_SSH_KEYS=str(self.root / "keys"), **extra)
+        return subprocess.run(["sh", str(ROOT / "app" / name)], env=environment, capture_output=True, text=True,
+                              timeout=30)
+
+    def file(self, name):
+        path = self.state / name
+        return path.read_text().strip() if path.exists() else None
+
+    def test_a_password_that_connects_becomes_the_frames_network(self):
+        (self.state / "wifi-pending").write_text("Heimnetz\n")
+        (self.state / "wifi-ssid").write_text("Altes Netz\n")
+        (self.root / "passphrase").write_text("geheim-geheim\n")
+        (self.root / "wifi-state").write_text("CONNECTED\n")
+        (self.root / "wifi-on").write_text("Heimnetz\n")
+        self.script("wifi-apply.sh")
+        self.assertEqual((self.file("wifi-status"), self.file("wifi-ssid")), ("connected", "Heimnetz"))
+        self.assertFalse((self.root / "busy").exists())
+        self.assertIsNone(self.file("wifi-pending"))
+        self.assertFalse((self.root / "passphrase").exists())
+        calls = self.calls.read_text()
+        self.assertLess(calls.index("deleteProfile Heimnetz"), calls.index("createProfile"))    # the old one first
+        self.assertIn('psk="' + "ab" * 32, calls)
+        self.assertNotIn("geheim", calls)
+
+    def test_a_password_that_fails_keeps_the_old_network(self):
+        (self.state / "wifi-pending").write_text("Heimnetz\n")
+        (self.state / "wifi-ssid").write_text("Altes Netz\n")
+        (self.root / "passphrase").write_text("geheim-geheim\n")
+        (self.root / "wifi-state").write_text("PENDING\n")
+        self.script("wifi-apply.sh")
+        self.assertEqual((self.file("wifi-status"), self.file("wifi-ssid")), ("failed", "Altes Netz"))
+        self.assertFalse((self.root / "passphrase").exists())
+
+    def test_still_on_the_old_network_is_a_failure(self):
+        # A wrong password for the new network: wifid stays on the one it knew.
+        (self.state / "wifi-pending").write_text("Heimnetz\n")
+        (self.state / "wifi-ssid").write_text("Altes Netz\n")
+        (self.root / "passphrase").write_text("geheim-geheim\n")
+        (self.root / "wifi-state").write_text("CONNECTED\n")
+        (self.root / "wifi-on").write_text("Altes Netz\n")
+        self.script("wifi-apply.sh")
+        self.assertEqual((self.file("wifi-status"), self.file("wifi-ssid")), ("failed", "Altes Netz"))
+
+    def test_changing_networks_takes_a_moment(self):
+        # wifid still reports the old network for the first seconds.
+        (self.state / "wifi-pending").write_text("Heimnetz\n")
+        (self.root / "passphrase").write_text("geheim-geheim\n")
+        (self.root / "wifi-state").write_text("CONNECTED\n")
+        (self.root / "wifi-on").write_text("Altes Netz\n")
+        self.command("sleep", """n=$(cat "$ROOT/slept" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$ROOT/slept"
+[ "$n" -ge 4 ] && echo Heimnetz > "$ROOT/wifi-on"; :""")
+        self.script("wifi-apply.sh")
+        self.assertEqual((self.file("wifi-status"), self.file("wifi-ssid")), ("connected", "Heimnetz"))
+
+    def test_a_name_wpa_cli_prints_differently_still_connects(self):
+        (self.state / "wifi-pending").write_text("Café Gast\n")
+        (self.state / "wifi-open").write_text("1\n")
+        (self.root / "wifi-state").write_text("CONNECTED\n")
+        (self.root / "wifi-on").write_text("Caf\\xc3\\xa9 Gast\n")
+        self.script("wifi-apply.sh")
+        self.assertEqual((self.file("wifi-status"), self.file("wifi-ssid")), ("connected", "Café Gast"))
+
+    def test_the_watchdog_waits_while_a_network_is_being_set_up(self):
+        (self.state / "wifi-ssid").write_text("Heimnetz\n")
+        (self.root / "wifi-state").write_text("NA\n")
+        (self.root / "busy").write_text(f"{int(time.time())}\n")
+        self.assertNotIn("cmConnect", self.watchdog(2, 'echo "beat $n" > "$KT_ALIVE"'))
+
+    def test_a_mark_left_by_a_killed_script_does_not_hold_the_watchdog_for_ever(self):
+        (self.state / "wifi-ssid").write_text("Heimnetz\n")
+        (self.root / "wifi-state").write_text("NA\n")
+        (self.root / "busy").write_text(f"{int(time.time()) - 600}\n")
+        self.assertIn("cmConnect", self.watchdog(2, 'echo "beat $n" > "$KT_ALIVE"'))
+
+    def test_an_open_network(self):
+        (self.state / "wifi-pending").write_text("Café Gast\n")
+        (self.state / "wifi-open").write_text("1\n")
+        (self.root / "wifi-state").write_text("CONNECTED\n")
+        (self.root / "wifi-on").write_text("Café Gast\n")
+        self.script("wifi-apply.sh")
+        self.assertEqual((self.file("wifi-status"), self.file("wifi-ssid")), ("connected", "Café Gast"))
+        self.assertIn('secured="no"', self.calls.read_text())
+        self.assertIsNone(self.file("wifi-open"))
+
+    def test_without_a_name_nothing_is_tried(self):
+        (self.root / "passphrase").write_text("geheim-geheim\n")
+        self.script("wifi-apply.sh")
+        self.assertEqual(self.file("wifi-status"), "no-name")
+        self.assertFalse((self.root / "passphrase").exists())
+        self.assertEqual(self.calls.read_text(), "")
+
+    def remote(self, rounds, client, switch="1", during=":"):
+        # "sleep" counts the rounds and ends the script after the last one.
+        (self.state / "remote").write_text(switch + "\n")
+        (self.state / "remote-server").write_text("rahmen@wartung.example\n2222\n2201\n")
+        (self.state / "remote-key").write_text("key\n")
+        (self.state / "remote-home" / ".ssh").mkdir(parents=True, exist_ok=True)
+        (self.state / "remote-home" / ".ssh" / "authorized_keys").write_text("ssh-ed25519 AAAA admin\n")
+        self.command("sleep", f"""n=$(cat "$ROOT/rounds" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$ROOT/rounds"
+{during}
+[ "$n" -gt {rounds} ] && kill $PPID""")
+        self.command("dbclient", f'echo "dbclient $* home=$HOME" >> "$CALLS"\n{client}')
+        self.command("dropbear", 'echo "dropbear $*" >> "$CALLS"; echo $$ > "$ROOT/server"; exec tail -f /dev/null')
+        self.script("remote.sh")
+        return self.calls.read_text()
+
+    def test_remote_maintenance_opens_a_port_on_the_server_that_leads_to_the_kindle(self):
+        calls = self.remote(1, ":")
+        self.assertIn(f"dbclient -i {self.state}/remote-key -N -T -K 30 -p 2222 -o BatchMode=yes "
+                      "-o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes "
+                      "-R 127.0.0.1:2201:127.0.0.1:2222 rahmen@wartung.example", calls)
+        self.assertIn(f"home={self.state}/remote-home", calls)      # where the server's key is pinned
+        # The Kindle's own SSH server: loopback only, keys only, no forwarding.
+        self.assertIn(f"dropbear -F -s -j -k -p 127.0.0.1:2222 -r {self.state}/remote-host-key "
+                      f"-D {self.root}/keys", calls)
+        self.assertEqual((self.root / "keys" / "authorized_keys").read_text(), "ssh-ed25519 AAAA admin\n")
+        self.assertEqual(calls.count("dropbear -F"), 1)
+        with self.assertRaises(ProcessLookupError):                 # and it ends with the script
+            os.kill(int((self.root / "server").read_text()), 0)
+
+    def test_remote_maintenance_stays_silent_while_switched_off(self):
+        self.assertEqual(self.remote(5, ":", switch="0"), "")
+
+    def test_remote_maintenance_needs_a_server(self):
+        (self.state / "remote").write_text("1\n")
+        self.command("sleep", 'kill $PPID')
+        self.command("dbclient", 'echo dbclient >> "$CALLS"')
+        self.script("remote.sh")
+        self.assertEqual(self.calls.read_text(), "")
+
+    def test_a_server_that_is_not_there_is_tried_again_after_five_minutes(self):
+        calls = self.remote(31, "exit 1")       # 15 rounds of 20 s between two attempts
+        self.assertEqual(calls.count("dbclient -i"), 2)
+        self.assertEqual(calls.count("dropbear -F"), 1)             # the SSH server keeps running meanwhile
+
+    def test_switching_remote_maintenance_off_ends_the_connection(self):
+        calls = self.remote(4, 'echo $$ > "$ROOT/client"; exec tail -f /dev/null',
+                            during='[ "$n" = 2 ] && echo 0 > "$KT_STATE_DIR/remote"')
+        self.assertEqual(calls.count("dbclient -i"), 1)
+        for name in ("client", "server"):
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int((self.root / name).read_text()), 0)
+
+    def watchdog(self, rounds, beat):
+        # "sleep" is the clock of the loop: it counts the rounds, plays the
+        # app's heartbeat and ends the watchdog after the last one.
+        self.command("sleep", f"""n=$(cat "$ROOT/rounds" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$ROOT/rounds"
+{beat}
+[ "$n" -gt {rounds} ] && kill $PPID""")
+        self.script("watchdog.sh")
+        return self.calls.read_text()
+
+    def test_the_watchdog_leaves_a_living_app_alone(self):
+        (self.root / "wifi-state").write_text("CONNECTED\n")
+        self.assertEqual(self.watchdog(8, 'echo "beat $n" > "$KT_ALIVE"'), "")
+
+    def test_the_watchdog_kills_an_app_that_stopped_beating(self):
+        (self.root / "wifi-state").write_text("CONNECTED\n")
+        calls = self.watchdog(8, '[ "$n" -lt 3 ] && echo "beat $n" > "$KT_ALIVE"')
+        self.assertEqual(calls.count("killall -9 kindle-telegram"), 2)     # after three silent minutes, and again
+
+    def test_the_watchdog_kills_an_app_that_never_beat(self):
+        (self.root / "wifi-state").write_text("CONNECTED\n")
+        self.assertIn("killall -9 kindle-telegram", self.watchdog(5, ":"))
+
+    def test_the_watchdog_asks_for_the_frames_network_when_wifi_is_down(self):
+        (self.state / "wifi-ssid").write_text("Heimnetz\n")
+        (self.root / "wifi-state").write_text("NA\n")
+        calls = self.watchdog(1, 'echo "beat $n" > "$KT_ALIVE"')
+        self.assertIn("set com.lab126.wifid cmConnect Heimnetz", calls)
+
+
+class LoggedOut(unittest.TestCase):
+    """Telegram ended the session: the recording asks for a new login."""
+
+    def test_a_lost_login_is_told_once(self):
+        frame = Frame(seen="5000", logged_in="1")
+        state = frame.run(replay="fixture-logged-out.jsonl")
+        self.assertEqual((state["screen"], state["notice"]), ("main", "1"))
+        state = frame.run(CLOSE, replay="fixture-logged-out.jsonl")
+        self.assertEqual(state["notice"], "0")
+        self.assertIsNone(frame.file("logged-in"))
+        self.assertEqual(frame.run(replay="fixture-logged-out.jsonl")["notice"], "0")
+
+    def test_the_notice_leads_to_the_login(self):
+        frame = Frame(seen="5000", logged_in="1")
+        self.assertEqual(frame.run("tap 512 460", replay="fixture-logged-out.jsonl")["screen"], "login")
+
+    def test_a_frame_that_never_was_logged_in_says_nothing(self):
+        frame = Frame(seen="5000")
+        self.assertEqual(frame.run(replay="fixture-logged-out.jsonl")["notice"], "0")
+
+    def test_a_login_is_remembered(self):
+        frame = Frame(seen="5000")
+        frame.run()
+        self.assertEqual(frame.file("logged-in"), "1")
+
+
+if __name__ == "__main__":
+    if not BINARY.exists():
+        raise SystemExit(f"{BINARY} is missing: run ./dev run ./build-app")
+    warnings.simplefilter("ignore", ResourceWarning)
+    unittest.main(verbosity=1, warnings="ignore")

@@ -1,0 +1,7 @@
+# Adds what TDLib needs on top of the shared Kindle build image
+# (built from the festival counter's Containerfile, kept as Containerfile.base).
+FROM localhost/kindle-touch-dev:2026.08
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake gperf perl ccache \
+    && rm -rf /var/lib/apt/lists/*

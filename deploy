@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Puts the built app on the Kindle and restarts it:  ./deploy
+# KINDLE_HOST=kindle uses the USB network instead of Wi-Fi.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+kindle=(ssh -F ssh_config -o LogLevel=ERROR -o ConnectTimeout=8 "${KINDLE_HOST:-kindle-wifi}")
+dir=/mnt/us/kindle-telegram
+# Under another name first: a restart during the upload must not take a
+# half-written binary over.
+# The size is checked on the Kindle: a dropped connection ends the upload
+# without an error there.
+size=$(stat -c %s build/bin/kindle-telegram)
+"${kindle[@]}" "cat > $dir/kindle-telegram.part && [ \$(wc -c < $dir/kindle-telegram.part) -eq $size ] && chmod +x $dir/kindle-telegram.part && mv $dir/kindle-telegram.part $dir/kindle-telegram.new" < build/bin/kindle-telegram
+# Scripts go up under a new name and are swapped in only when they differ:
+# overwriting start.sh while it runs would confuse the shell reading it.
+for script in start.sh wifi-apply.sh wifi-scan.sh wifi-reset.sh watchdog.sh remote.sh; do
+    size=$(stat -c %s "app/$script")
+    "${kindle[@]}" "cat > $dir/$script.new; [ \$(wc -c < $dir/$script.new) -eq $size ] || { rm -f $dir/$script.new; exit 1; }; cmp -s $dir/$script.new $dir/$script && rm $dir/$script.new || mv $dir/$script.new $dir/$script; chmod +x $dir/$script" < "app/$script"
+done
+# The jailbreak's boot hook lies in the storage root.
+"${kindle[@]}" "cat > /mnt/us/emergency.sh.new && mv /mnt/us/emergency.sh.new /mnt/us/emergency.sh" < app/emergency.sh
+# The drawing of the welcome page (not in Git: build/logo/logo.png).
+for picture in logo.png splash.png; do
+    if [ -r build/logo/$picture ]; then
+        "${kindle[@]}" "cat > $dir/$picture" < build/logo/$picture
+    fi
+done
+# A running start.sh takes the new binary over on "restart"; otherwise start it.
+"${kindle[@]}" "if pidof kindle-telegram >/dev/null; then echo restart > /var/run/kindle-telegram-control
+else /usr/bin/setsid $dir/start.sh </dev/null >/dev/null 2>&1 & fi"

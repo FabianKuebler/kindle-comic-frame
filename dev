@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+image_name="localhost/kindle-telegram-dev:1"
+
+case "${1:-}" in
+  image)
+    podman build -t "$image_name" -f "$project_dir/containers/Containerfile" "$project_dir/containers"
+    ;;
+  shell)
+    exec podman run --rm -it -v "$project_dir:/work:z" -w /work "$image_name" bash
+    ;;
+  run)
+    shift
+    exec podman run --rm -v "$project_dir:/work:z" -w /work "$image_name" "$@"
+    ;;
+  eink)
+    shift
+    exec podman run --rm -v "$project_dir:/work:z" -w /work/vendor/eink-emulator \
+      -p 2222:2222 -p 2223:2223 -p 5900:5900 \
+      "$image_name" ./eink "$@"
+    ;;
+  *)
+    echo "Usage: ./dev {image|shell|run COMMAND...|eink ARGUMENTS...}" >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Cut pages of comic strips into pages for the Kindle screen.
+
+Input: pictures of book pages that hold two daily strips each, one above
+the other (your own scans of books you own; no pictures come with this
+repository). All pictures below SOURCE_DIR are taken in the order of their
+paths.
+
+Every daily strip is cut out and split at the gutter nearest to its middle;
+each half (usually two panels) becomes one page for the landscape screen
+(1024x758), with a white border around it. Strips without a usable gutter
+become one page. Colour Sunday pages and pages that are not two strips are
+skipped.
+
+Usage: extract-comics SOURCE_DIR OUT_DIR [--smooth] [--start N] [--limit N]
+                      [--tall TEXT ...]
+  --smooth     round off the stair steps of coarse, jagged scans
+  --start N    number of the first page written (to add to an earlier run)
+  --limit N    stop after N strips
+  --tall TEXT  a portrait page whose path contains TEXT (a poem, say) is
+               kept and cut at the white between its paragraphs
+Needs numpy and Pillow (build/venv).
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+HALF_BOX = (874, 646)      # largest size of half a strip: 1024x758 minus the border
+WHOLE_BOX = (984, 688)     # the same for a strip that could not be split
+INK = 150            # grey value below which a pixel counts as drawn
+
+
+def runs(mask):
+    """Start and end (exclusive) of every run of True values."""
+    padded = np.concatenate(([False], mask, [False]))
+    edges = np.flatnonzero(padded[1:] != padded[:-1])
+    return list(zip(edges[::2], edges[1::2]))
+
+
+def is_colour(image):
+    small = np.asarray(image.convert("RGB").resize((192, 120)), dtype=np.int16)
+    spread = small.max(axis=2) - small.min(axis=2)
+    return (spread > 40).mean() > 0.02
+
+
+def strips_of(gray):
+    """Bounding boxes of the strips on a page, or None if it is no strip page."""
+    ink = gray < INK
+    height, width = ink.shape
+    bands = [(a, b) for a, b in runs(ink.sum(axis=1) > 2) if b - a > 40]
+    merged = []
+    for a, b in bands:                       # close gaps inside one strip,
+        # but not the narrow gap between two full strips
+        if merged and a - merged[-1][1] < 30 and min(b - a, merged[-1][1] - merged[-1][0]) < 0.3 * height:
+            merged[-1] = (merged[-1][0], b)
+        else:
+            merged.append((a, b))
+    boxes = []
+    for a, b in merged:
+        columns = np.flatnonzero(ink[a:b].sum(axis=0) > 1)
+        if len(columns) == 0:
+            continue
+        boxes.append((columns[0], a, columns[-1] + 1, b))
+    if len(boxes) not in (1, 2):             # one strip alone on a page is rare but real
+        return None
+    for x0, y0, x1, y1 in boxes:
+        if x1 - x0 < 0.7 * width or not 0.3 * height < y1 - y0 < 0.5 * height:
+            return None
+    return boxes
+
+
+def middle_gutter(strip):
+    """Column to split a strip at, or None when it has to stay whole.
+
+    Of all the gaps between panels the one closest to the middle is taken,
+    so the two pages come out as even as the strip allows. A gap counts when
+    it is
+    - empty, or as good as empty (a speck of dirt), and near the middle, or
+    - narrow white next to the frame of a panel. Something small may reach
+      across it (a balloon, a line); between two frames a little more.
+    White space inside a framed panel is no gap: its columns still hold the
+    top and bottom line of the frame, which is what tells the two apart.
+    The frame-based rules therefore take only columns that are empty along
+    the upper and lower edge of the strip.
+    """
+    ink = strip < INK
+    height, width = ink.shape
+    per_column = ink.sum(axis=0)
+    frame = per_column > 0.6 * height
+    wide_enough = max(6, width // 240)
+    band = max(4, height * 7 // 100)
+    open_ended = ink[:band].sum(axis=0) + ink[-band:].sum(axis=0) <= 1
+    candidates = []
+
+    def collect(most_ink, narrowest, low, high, frames):
+        for a, b in runs((per_column <= most_ink) & (open_ended | (frames == 0))):
+            if b - a < narrowest:
+                continue
+            centre = (a + b) // 2
+            if not low * width < centre < high * width:
+                continue
+            beside = int(frame[max(0, a - 8):a].any()) + int(frame[b:b + 8].any())
+            if beside >= frames:
+                candidates.append(centre)
+
+    collect(0, 5, 0.3, 0.7, 0)
+    collect(2, 3, 0.3, 0.7, 0)
+    collect(height * 32 // 1000, wide_enough, 0.18, 0.82, 1)
+    collect(height * 50 // 1000, wide_enough, 0.18, 0.82, 2)
+    if not candidates:
+        return None
+    return min(candidates, key=lambda centre: abs(centre - width / 2))
+
+
+def trim(part):
+    ink = part < INK
+    rows = np.flatnonzero(ink.any(axis=1))
+    columns = np.flatnonzero(ink.any(axis=0))
+    return part[rows[0]:rows[-1] + 1, columns[0]:columns[-1] + 1]
+
+
+def special_pages(gray, path, tall):
+    """Screen pages for a page without strips, or [] when it is left out.
+
+    Kept are the pages named with --tall (cut at the white between
+    paragraphs into pieces that fit the wide screen) and every page in
+    landscape format (single drawings, chapter titles), shown whole. Other
+    pages in portrait format (forewords, imprints and the like) are dropped.
+    """
+    height, width = gray.shape
+    if any(text in str(path) for text in tall):
+        pieces = poem_pieces(trim(gray))
+    elif width > height:
+        pieces = [trim(gray)]
+    else:
+        return []
+    pages = []
+    for piece in pieces:
+        image = Image.fromarray(piece)
+        scale = min(WHOLE_BOX[0] / image.width, WHOLE_BOX[1] / image.height)
+        image = image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
+        pages.append(image.point(lambda value: min(255, (value + 8) // 17 * 17)))
+    return pages
+
+
+def poem_pieces(part):
+    """Cuts a tall piece at the white row gap nearest its middle, again and again."""
+    height, width = part.shape
+    if height <= 0.85 * width:
+        return [part]
+    empty = (part < INK).sum(axis=1) <= 2      # a speck of dirt is still white
+    gaps = [(a + b) // 2 for a, b in runs(empty) if b - a >= 12 and 0.25 * height < (a + b) / 2 < 0.75 * height]
+    if not gaps:
+        return [part]
+    cut = min(gaps, key=lambda row: abs(row - height / 2))
+    return poem_pieces(trim(part[:cut])) + poem_pieces(trim(part[cut:]))
+
+
+def smooth(part):
+    """Rounds off the stair steps of the jagged scans; three times the size."""
+    image = Image.fromarray(part)
+    image = image.resize((image.width * 3, image.height * 3), Image.BICUBIC)
+    image = image.filter(ImageFilter.GaussianBlur(1.8))
+    return image.point(lambda value: max(0, min(255, (value - 150) * 3 + 128)))
+
+
+def pages_of(strip, jagged):
+    """Screen pages for one strip: its two halves, or the whole strip."""
+    cut = middle_gutter(strip)
+    pages_of.cut = None if cut is None else cut / strip.shape[1]
+    parts = [trim(strip)] if cut is None else [trim(strip[:, :cut]), trim(strip[:, cut:])]
+    box = WHOLE_BOX if cut is None else HALF_BOX
+    pages = []
+    for part in parts:
+        image = smooth(part) if jagged else Image.fromarray(part)
+        scale = min(box[0] / image.width, box[1] / image.height)
+        image = image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
+        # 16 grey levels are all the screen shows; fewer colours, smaller files.
+        pages.append(image.point(lambda value: min(255, (value + 8) // 17 * 17)))
+    return pages
+
+
+def main():
+    arguments, tall, limit, start, jagged = [], [], None, 0, False
+    words = iter(sys.argv[1:])
+    for word in words:
+        if word == "--smooth":
+            jagged = True
+        elif word == "--limit":
+            limit = int(next(words))
+        elif word == "--start":
+            start = int(next(words))
+        elif word == "--tall":
+            tall.append(next(words))
+        else:
+            arguments.append(word)
+    if len(arguments) != 2:
+        sys.exit(__doc__)
+    source, out = Path(arguments[0]), Path(arguments[1])
+    out.mkdir(parents=True, exist_ok=True)
+    kinds = (".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff")
+    sources = sorted(path for path in source.rglob("*") if path.suffix.lower() in kinds)
+    count, strips = start, 0
+    unsplit = colour = other = special = 0
+    # One line per page for whoever wants to look the cut over: file, strip,
+    # scan ("clean" or "jagged"), where the strip was cut (share of its
+    # width, "-" = not cut), and the strip's width and height.
+    index = open(out / "index.tsv", "a" if start else "w")
+    for page_path in sources:
+        if limit is not None and strips >= limit:
+            break
+        image = Image.open(page_path)
+        if is_colour(image):
+            colour += 1
+            continue
+        gray = np.asarray(image.convert("L"))
+        boxes = strips_of(gray)
+        if boxes is None:
+            pages = special_pages(gray, page_path, tall)
+            if not pages:
+                other += 1
+                print("skipped", page_path.parent.name[:20], page_path.name)
+                continue
+            special += 1
+            for page in pages:
+                print(f"{count:04d}.png", "special", page_path.stem, "-", gray.shape[1], gray.shape[0],
+                      sep="\t", file=index)
+                page.save(out / f"{count:04d}.png", optimize=True)
+                count += 1
+            continue
+        for x0, y0, x1, y1 in boxes:
+            pages = pages_of(gray[y0:y1, x0:x1], jagged)
+            strips += 1
+            unsplit += len(pages) == 1
+            for page in pages:
+                cut = "-" if pages_of.cut is None else f"{pages_of.cut:.3f}"
+                print(f"{count:04d}.png", strips, "jagged" if jagged else "clean", cut,
+                      x1 - x0, y1 - y0, sep="\t", file=index)
+                page.save(out / f"{count:04d}.png", optimize=True)
+                count += 1
+    print(f"{count - start} pages from {strips} strips ({unsplit} unsplit), "
+          f"{special} special pages kept, {colour} colour pages and {other} other pages skipped")
+
+
+if __name__ == "__main__":
+    main()

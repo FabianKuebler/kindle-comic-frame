@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Builds Dropbear's SSH client, server and key tool for remote maintenance
+# (app/remote.sh), for the Kindle and for the host (tests):
+#   ./dev run ./build-remote
+# Source: vendor/src/dropbear-2026.95 (untracked;
+# https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2, sha256
+# 931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36). The
+# Kindle's own Dropbear is too old to rely on.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+src="$root/vendor/src/dropbear-2026.95"
+triple=arm-kindle5-linux-gnueabi
+mkdir -p "$root/build/bin"
+build() {      # directory, configure arguments
+  local dir="$root/build/$1"; shift
+  rm -rf "$dir" && mkdir -p "$dir" && cd "$dir"
+  # No password logins and no questions: the frame has nobody to answer.
+  cat > localoptions.h <<'O'
+#define DROPBEAR_CLI_PASSWORD_AUTH 0
+#define DROPBEAR_CLI_AGENTFWD 0
+#define DROPBEAR_CLI_PROXYCMD 0
+#define DROPBEAR_USE_PASSWORD_ENV 0
+#define DROPBEAR_SVR_PASSWORD_AUTH 0
+#define DROPBEAR_SVR_PAM_AUTH 0
+#define DROPBEAR_SVR_AGENTFWD 0
+#define DROPBEAR_X11FWD 0
+/* Ed25519 keys only; key exchange only as a hybrid with a post-quantum
+ * part (a recording of today's traffic stays closed to a later quantum
+ * computer); ChaCha20-Poly1305 or AES-256. */
+#define DROPBEAR_RSA 0
+#define DROPBEAR_ECDSA 0
+#define DROPBEAR_SK_KEYS 0
+#define DROPBEAR_DH_GROUP14_SHA256 0
+#define DROPBEAR_DH_GROUP1_CLIENTONLY 0
+#define DROPBEAR_ECDH 0
+#define DROPBEAR_CURVE25519 0
+#define DROPBEAR_AES128 0
+O
+  "$src/configure" --disable-zlib --disable-pam --disable-lastlog --disable-utmp --disable-utmpx \
+    --disable-wtmp --disable-wtmpx --enable-bundled-libtom "$@" >/dev/null
+  make -j"${JOBS:-6}" PROGRAMS="dropbear dbclient dropbearkey" >/dev/null
+}
+build dropbear-host
+for program in dropbear dbclient dropbearkey; do cp $program "$root/build/bin/$program-host"; done
+build dropbear --host=$triple
+for program in dropbear dbclient dropbearkey; do $triple-strip -o "$root/build/bin/$program" $program; done
+ls -la "$root"/build/bin/dropbear* "$root"/build/bin/dbclient*

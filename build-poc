@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Links the TDLib login test for the Kindle:  ./dev run ./build-poc
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+td="$root/build/td"
+triple=arm-kindle5-linux-gnueabi
+mkdir -p "$root/build/bin"
+
+# All static TDLib libraries, in a group because they depend on each other.
+libs=$(find "$td" -name '*.a' | sort)
+
+$triple-gcc -Os -std=gnu99 -Wall -Wextra -c "$root/app/poc-login.c" -o "$root/build/poc-login.o" \
+  -I"$root/vendor/src/td" -I"$td" -I"$root/third_party/qrcodegen"
+$triple-gcc -Os -std=gnu99 -c "$root/third_party/qrcodegen/qrcodegen.c" -o "$root/build/qrcodegen.o"
+$triple-g++ -o "$root/build/bin/poc-login" "$root/build/poc-login.o" "$root/build/qrcodegen.o" \
+  -Wl,--start-group $libs -Wl,--end-group \
+  "$root/build/sysroot/lib/libssl.a" "$root/build/sysroot/lib/libcrypto.a" "$root/build/sysroot/lib/libz.a" \
+  -static-libstdc++ -static-libgcc -Wl,--gc-sections -lpthread -ldl -lrt -lm
+$triple-strip -o "$root/build/bin/poc-login.stripped" "$root/build/bin/poc-login"
+ls -la "$root/build/bin"

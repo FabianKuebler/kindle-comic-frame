@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Puts remote maintenance on the Kindle (after tools/remote-prepare and
+# ./dev run ./build-remote):  KINDLE_HOST=kindle tools/remote-install
+# The switch in the settings stays as it is (off on a new frame).
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+kindle=(ssh -F ssh_config -o LogLevel=ERROR -o ConnectTimeout=8 "${KINDLE_HOST:-kindle-wifi}")
+dir=/mnt/us/kindle-telegram state=/var/local/kindle-telegram from=build/remote/state
+for program in dbclient dropbear; do
+    "${kindle[@]}" "cat > $dir/$program.new && chmod +x $dir/$program.new && mv $dir/$program.new $dir/$program" < build/bin/$program
+done
+"${kindle[@]}" "umask 077; mkdir -p $state/remote-home/.ssh; cat > $state/remote-key" < "$from/remote-key"
+"${kindle[@]}" "umask 077; cat > $state/remote-home/.ssh/known_hosts" < "$from/remote-home/.ssh/known_hosts"
+"${kindle[@]}" "umask 077; cat > $state/remote-host-key" < "$from/remote-host-key"
+"${kindle[@]}" "umask 077; cat > $state/remote-home/.ssh/authorized_keys" < "$from/remote-home/.ssh/authorized_keys"
+"${kindle[@]}" "umask 077; cat > $state/remote-server" < "$from/remote-server"
+"${kindle[@]}" "$dir/dbclient -V; $dir/dropbear -V; ls -la $state/remote-key $state/remote-server"

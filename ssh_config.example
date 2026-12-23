@@ -1,0 +1,21 @@
+# Copy to ssh_config and adjust:  cp ssh_config.example ssh_config
+# Usage: ssh -F ssh_config kindle       (USB network, after ./usb-up)
+#        ssh -F ssh_config kindle-wifi  (Wi-Fi: set HostName to the Kindle's address)
+Host kindle kindle-wifi
+    User root
+    IdentityFile ~/.ssh/id_rsa
+    IdentitiesOnly yes
+    UserKnownHostsFile ./.ssh/known_hosts
+    StrictHostKeyChecking accept-new
+    # the old Dropbear of the jailbreak's USBNetwork
+    HostKeyAlgorithms +ssh-rsa
+    PubkeyAcceptedAlgorithms +ssh-rsa
+
+Host kindle
+    HostName 192.168.15.244
+
+Host kindle-wifi
+    HostName 192.168.0.2
+
+# For remote maintenance append build/remote/ssh_config (written by
+# tools/remote-prepare): it adds the host "kindle-remote".

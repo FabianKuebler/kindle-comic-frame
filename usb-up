@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Gives the Kindle's USB network link its address (192.168.15.201; the Kindle
+# is 192.168.15.244). Needed after every plug-in; not stored permanently.
+set -euo pipefail
+device=$(ip -br addr | awk '/^enp.*u/{print $1}' | head -1)
+[ -n "$device" ] || { echo "no USB network device: is the Kindle plugged in?" >&2; exit 1; }
+nmcli dev modify "$device" ipv4.method manual ipv4.addresses 192.168.15.201/24 >/dev/null
+for _ in 1 2 3 4 5 6; do ping -c1 -W1 192.168.15.244 >/dev/null 2>&1 && exit 0; sleep 1; done
+echo "Kindle does not answer on 192.168.15.244" >&2; exit 1

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Saves the Kindle's screen as PNG:  ./device-shot out.png
+# KINDLE_HOST=kindle uses the USB network instead of Wi-Fi.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+out="${1:-build/fb.png}"
+ssh -F ssh_config -o LogLevel=ERROR -o ConnectTimeout=8 "${KINDLE_HOST:-kindle-wifi}" 'dd if=/dev/fb0 bs=768 count=1024 2>/dev/null' > build/fb.raw
+magick -size 768x1024 -depth 8 gray:build/fb.raw -crop 758x1024+0+0 +repage "$out"

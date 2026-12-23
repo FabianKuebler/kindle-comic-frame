@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Remote maintenance from end to end, in the build container: a real OpenSSH
+# server set up by server-setup.sh stands in for the maintenance server, the
+# Dropbear client and server built by build-remote play the Kindle, with
+# app/remote.sh between them. Needs the network (apt) and takes a minute:
+#   ./dev run ./build-remote && tests/remote-e2e
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+rm -rf build/remote-test
+KT_REMOTE_OUT=build/remote-test tools/remote-prepare localhost >/dev/null
+podman run --rm -v "$PWD:/work:z" -w /work localhost/kindle-telegram-dev:1 sh -c '
+set -u
+export DEBIAN_FRONTEND=noninteractive
+(apt-get update -qq && apt-get install -y -qq openssh-server openssh-client iproute2 procps) >/dev/null 2>&1 ||
+    { echo "apt failed"; exit 1; }
+t=build/remote-test
+mkdir -p /run/sshd /root/.ssh; ssh-keygen -A >/dev/null
+sh $t/server-setup.sh || exit 1
+/usr/sbin/sshd || exit 1
+# The computer of whoever maintains the frame: may log in to the server.
+cp $t/admin-key /root/.ssh/id_ed25519; cp $t/admin-key.pub /root/.ssh/authorized_keys; chmod 600 /root/.ssh/*
+rm -rf /srv/state; cp -r $t/state /srv/state; chown -R root: /srv/state; chmod -R go-rwx /srv/state; chmod 777 /srv
+run() { KT_STATE_DIR=/srv/state KT_LOG=/tmp/log KT_SSH_CLIENT=/work/build/bin/dbclient-host \
+        KT_SSH_SERVER=/work/build/bin/dropbear-host sh app/remote.sh & pid=$!; }
+check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: $2, expected $3"; fi; }
+echo 1 > /srv/state/remote; run; sleep 4
+check "tunnel port on the server, loopback only" "$(ss -ltn | grep -c "127.0.0.1:2201 ") $(ss -ltn | grep ":2201 " | grep -vc 127.0.0.1)" "1 0"
+check "the Kindle server listens on its loopback only" "$(ss -ltn | grep -c "127.0.0.1:2222 ") $(ss -ltn | grep ":2222 " | grep -vc 127.0.0.1)" "1 0"
+check "login to the Kindle through the server" "$(ssh -F $t/ssh_config kindle-remote echo here 2>&1)" "here"
+check "key exchange of that login" "$(ssh -v -F $t/ssh_config kindle-remote true 2>&1 | grep -c "kex: algorithm: \(mlkem768x25519-sha256\|sntrup761x25519-sha512\)")" "2"
+ssh-keygen -q -t ed25519 -N "" -f /tmp/other
+check "another key gets nowhere on the Kindle" "$(ssh -i /tmp/other -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -p 2201 root@127.0.0.1 echo here 2>&1 | grep -c "Permission denied")" "1"
+echo 0 > /srv/state/remote; sleep 26
+check "switched off: tunnel, client and Kindle server gone" "$(ss -ltn | grep -c ":2201 \|:2222 ") $(pgrep -xc dbclient-host)$(pgrep -xc dropbear-host)" "0 00"
+kill $pid; sleep 1
+echo "localhost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" > /srv/state/remote-home/.ssh/known_hosts
+echo 1 > /srv/state/remote; run; sleep 4
+check "a server with another key gets no tunnel" "$(ss -ltn | grep -c ":2201 ")" "0"
+kill $pid; pkill -x dbclient-host; pkill -x dropbear-host; sleep 1
+cp $t/state/remote-home/.ssh/known_hosts /srv/state/remote-home/.ssh/known_hosts
+c="/work/build/bin/dbclient-host -i /srv/state/remote-key -p 443 -o BatchMode=yes -o StrictHostKeyChecking=yes"
+export HOME=/srv/state/remote-home
+check "the frame account has no shell" "$($c rahmen@localhost id 2>&1 | grep -c "uid=")" "0"
+$c -N -R 127.0.0.1:2300:127.0.0.1:443 rahmen@localhost >/dev/null 2>&1 & sleep 3
+check "and opens no other port" "$(ss -ltn | grep -c ":2300 ")" "0"
+pkill dbclient-host
+$c -N -L 127.0.0.1:2400:127.0.0.1:443 rahmen@localhost >/dev/null 2>&1 & sleep 2
+check "and reaches nothing on the server" "$(ssh-keyscan -T 3 -p 2400 127.0.0.1 2>/dev/null | grep -c ssh-)" "0"
+pkill dbclient-host
+check "an old key exchange is refused by the server" "$(ssh -o KexAlgorithms=curve25519-sha256 -o BatchMode=yes -o StrictHostKeyChecking=no -p 443 root@localhost true 2>&1 | grep -c "no matching key exchange")" "1"
+'

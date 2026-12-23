@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Cross-builds zlib, OpenSSL and TDLib (static) for the Kindle into build/sysroot.
+# Run inside the build container:  ./dev run ./build-deps [zlib|openssl|tdlib-host|tdlib|all]
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+src="$root/vendor/src"
+sysroot="$root/build/sysroot"
+triple=arm-kindle5-linux-gnueabi
+jobs="${JOBS:-6}"
+export CCACHE_DIR="$root/build/ccache"
+mkdir -p "$sysroot" "$CCACHE_DIR"
+
+build_zlib() {
+  rm -rf "$root/build/zlib" && mkdir -p "$root/build/zlib" && cd "$root/build/zlib"
+  CHOST=$triple CFLAGS="-O2 -fPIC" "$src/zlib-1.4/configure" --static --prefix="$sysroot"
+  make -j"$jobs" && make install
+}
+
+build_openssl() {
+  rm -rf "$root/build/openssl" && mkdir -p "$root/build/openssl" && cd "$root/build/openssl"
+  # Kernel headers 2.6.32 / glibc 2.12: no AF_ALG engine, no kTLS, no getrandom().
+  "$src/openssl-3.5.10/Configure" linux-armv4 --cross-compile-prefix=$triple- \
+    --prefix="$sysroot" --libdir=lib --openssldir=/etc/ssl \
+    no-shared no-tests no-apps no-docs no-engine no-afalgeng no-dso no-legacy \
+    no-ssl3 no-dtls no-comp no-quic no-srp no-idea no-rc2 no-rc5 no-md2 no-md4 no-mdc2 \
+    no-whirlpool no-seed no-camellia no-aria no-sm2 no-sm3 no-sm4 no-gost \
+    -ffunction-sections -fdata-sections
+  make -j"$jobs" build_libs && make install_dev
+}
+
+# TDLib generates sources with host tools first.
+build_tdlib_host() {
+  mkdir -p "$root/build/td-host" && cd "$root/build/td-host"
+  cmake -DCMAKE_BUILD_TYPE=Release "$src/td"
+  cmake --build . --target prepare_cross_compiling -j"$jobs"
+}
+
+build_tdlib() {
+  # glibc 2.12 headers have no sendmmsg/recvmmsg.
+  sed -i 's|^#if TD_LINUX$|#if TD_LINUX \&\& !defined(TD_NO_MMSG)|' "$src/td/tdutils/td/utils/port/config.h"
+  mkdir -p "$root/build/td" && cd "$root/build/td"
+  cmake -DCMAKE_TOOLCHAIN_FILE="$root/containers/kindle5.cmake" \
+    -DCMAKE_BUILD_TYPE=MinSizeRel \
+    -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_CXX_FLAGS="-DTD_NO_MMSG -ffunction-sections -fdata-sections" \
+    -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections" \
+    -DCMAKE_INSTALL_PREFIX="$sysroot" \
+    -DOPENSSL_ROOT_DIR="$sysroot" -DOPENSSL_USE_STATIC_LIBS=TRUE \
+    -DZLIB_ROOT="$sysroot" -DZLIB_USE_STATIC_LIBS=ON \
+    -DTD_ENABLE_JNI=OFF -DTD_ENABLE_DOTNET=OFF \
+    "$src/td"
+  cmake --build . --target tdjson_static -j"$jobs"
+}
+
+case "${1:-all}" in
+  zlib) build_zlib ;;
+  openssl) build_openssl ;;
+  tdlib-host) build_tdlib_host ;;
+  tdlib) build_tdlib ;;
+  all) build_zlib; build_openssl; build_tdlib_host; build_tdlib ;;
+  *) echo "Usage: $0 [zlib|openssl|tdlib-host|tdlib|all]" >&2; exit 2 ;;
+esac
