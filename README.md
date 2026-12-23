@@ -95,6 +95,11 @@ Taps can be sent over SSH for testing:
 `echo 'tap 900 600' > /var/run/kindle-telegram-control` (landscape
 coordinates, 1024×758).
 
+## The frame
+
+The 3D-printable picture frame, its stand and the gift box are in
+[`frame/`](frame/README.md): one parametric OpenSCAD file and the STL files.
+
 ## Remote maintenance
 
 ```sh
