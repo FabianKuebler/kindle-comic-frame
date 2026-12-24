@@ -1,4 +1,4 @@
-/* Host-only FBInk stand-in: canvas previews use GUEST_COUNTER_CANVAS_PGM. */
+/* Host-only FBInk stand-in: canvas previews use KT_CANVAS_PGM. */
 #include "fbink.h"
 #include <string.h>
 

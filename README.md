@@ -10,6 +10,8 @@ It is a native framebuffer program (C, FBInk, TDLib) that replaces Amazon's
 interface on the device. This is a personal project, built for one device as
 a gift. It works, but there is no installer; expect to read the scripts.
 
+<!-- A photo of the finished frame belongs here. -->
+
 ## What it does
 
 - **Comics** by default, one half strip per page. Tap the lower right for
@@ -32,11 +34,21 @@ a gift. It works, but there is no installer; expect to read the scripts.
 
 ## Pictures are not included
 
-This repository contains no comics, photos or drawings. The frame shows
-whatever PNG pages lie in its `comics/` directory, and `splash.png` /
+This repository contains no comics, photos or drawings, because the rights
+to the ones the original frame shows belong to their author and publisher.
+The frame shows whatever PNG pages lie in its `comics/` directory
+(`0000.png`, `0001.png`, …, 1024×758 or smaller), and `splash.png` /
 `logo.png` as the boot and welcome pictures. Supply pictures you have the
-right to use. `tools/extract-comics` cuts scanned book pages into half
-strips for the landscape screen; it expects your own scans.
+right to use. `tools/extract-comics` cuts pictures of book pages with two
+strips each into half strips for the landscape screen; it expects your own
+scans of books you own.
+
+The welcome page of the assistant names the comic strip the original frame
+was made for. For other pictures change that heading and the sentence below
+it in `app/i18n.c` and `draw_welcome()` in `app/screens.c`.
+
+For the same reason the lid of the gift box in `frame/` is plain: the
+original has a drawing pressed into it, which is not included.
 
 ## Hardware and requirements
 
@@ -120,10 +132,22 @@ path against a real OpenSSH server in a container.
 
 MIT, see `LICENSE`. Third-party parts in this repository keep their own:
 
-- `assets/fonts/`: Literata, IBM Plex Sans and Noto Emoji (SIL Open Font
-  License), DejaVu Sans (its own free licence); the licence texts lie next
-  to the fonts.
-- `third_party/cjson` (MIT), `third_party/qrcodegen` (MIT).
+- `assets/fonts/` and `frame/fonts/`: Literata, IBM Plex Sans and Noto
+  Emoji (SIL Open Font License 1.1), DejaVu Sans (Bitstream Vera licence,
+  DejaVu's changes are in the public domain); the licence texts lie next to
+  the fonts.
+- `third_party/cjson`: cJSON (MIT, `third_party/cjson/LICENSE`).
+- `third_party/qrcodegen`: QR Code generator library by Project Nayuki
+  (MIT, the text is at the top of both source files).
+
+Not in the repository, but part of what you build from it:
+
+- FBInk (GPL-3.0-or-later) is linked into the device binary, and with it
+  stb_image and stb_truetype (public domain or MIT). A binary you pass on
+  is therefore under the GPL as a whole; this repository publishes source
+  only.
+- TDLib (Boost Software License 1.0), OpenSSL (Apache License 2.0), zlib
+  (zlib licence), Dropbear (MIT-style licences, see its `LICENSE`).
 
 Telegram is a trademark of Telegram FZ-LLC; this project is not affiliated
 with Telegram or Amazon.
