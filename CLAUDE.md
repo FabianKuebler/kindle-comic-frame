@@ -1,4 +1,4 @@
-# kindle-telegram
+# kindle-comic-frame
 
 A picture and message frame for a jailbroken Kindle Paperwhite 2 (TDLib,
 FBInk). Start with `README.md`.

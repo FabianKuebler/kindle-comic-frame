@@ -1,4 +1,4 @@
-# kindle-telegram
+# kindle-comic-frame
 
 A picture and message frame made from a jailbroken Kindle Paperwhite 2. It
 shows comic strips full screen, and when someone writes to you in a Telegram
@@ -17,7 +17,8 @@ a gift. It works, but there is no installer; expect to read the scripts.
 - **Comics** by default, one half strip per page. Tap the lower right for
   the next page, the lower left to go back. The position is remembered.
 - **Telegram messages** from the chosen chats (per chat: off, everything, or
-  photos only) lie on top as a pile, oldest first, with sender and time.
+  photos only) lie on top as a pile, newest first (or oldest first, a setting), with
+  sender and time.
   Long texts get several pages. Only the cross at the top right dismisses
   the pile.
 - **Front light**: a tap at the top centre toggles it. New messages can
