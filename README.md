@@ -11,7 +11,7 @@ I built it as a Christmas present and wrote about it here:
 [My Most Ambitious Christmas Present Runs on a 13-Year-Old Kindle](https://fabian-kuebler.com/posts/ambitious-christmas-present/).
 
 This is one device's software, published as it is. It works, but there is no
-installer; expect to read the scripts.
+installer; expect your AI agent to read the scripts ;)
 
 ## What is in here
 
