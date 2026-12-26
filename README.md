@@ -8,7 +8,7 @@ anything and never marks a message as read.
 ![The frame on its stand, the open box and the lid](docs/frame.jpg)
 
 I built it as a Christmas present and wrote about it here:
-[My Most Ambitious Christmas Present Runs on a 13-Year-Old Kindle](https://fabian-kuebler.com/posts/ambitious-christmas-present/).
+[My Most Polished Christmas Present Runs on a 13-Year-Old Kindle](https://fabian-kuebler.com/posts/polished-christmas-present/).
 
 This is one device's software, published as it is. It works, but there is no
 installer; expect your AI agent to read the scripts ;)
