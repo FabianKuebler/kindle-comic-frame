@@ -86,6 +86,9 @@ int ui_urgent(void);
 void ui_init(void);
 void ui_leave(void);
 void ui_repaint(void);
+/* The power button was pressed: the picture stays, light off, no taps; 0 wakes. */
+void ui_sleep(int asleep);
+int ui_asleep(void);
 int ui_page_id(void);
 /* One line about what the frame shows, for the tests (KT_DUMP). */
 void ui_describe(FILE *out);

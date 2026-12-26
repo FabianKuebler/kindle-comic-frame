@@ -45,8 +45,17 @@ if [ -n "$KT_BOOT" ]; then
     done
     echo "boot start at $(cut -d' ' -f1 /proc/uptime) s, waited $i s for powerd" >> "$log"
 fi
-# Touch and Wi-Fi die when the Kindle sleeps: wake it and keep it awake.
-lipc-set-prop -i com.lab126.powerd preventScreenSaver 1
+# Only the power button puts the Kindle to sleep (power.sh); the app keeps it
+# awake otherwise. powerd ignores the button while preventScreenSaver is set,
+# while the GUI has not reported itself started (gui-standin does that), and
+# while the splash module is loaded, which only the GUI would unload.
+# Without the screensaver module the picture stays when the Kindle sleeps.
+killall gui-standin 2>/dev/null
+"$dir/gui-standin" >> "$log" 2>&1 &
+lipc-set-prop -i com.lab126.powerd preventScreenSaver 0
+for module in splash screensaver; do
+    lipc-set-prop com.lab126.blanket unload -s "$module" >> "$log" 2>&1
+done
 lipc-set-prop -i com.lab126.powerd wakeUp 1
 cd "$dir" || exit 1
 # The watchdog reconnects Wi-Fi and kills a hanging app.
@@ -56,6 +65,9 @@ watchdog=$!
 # Remote maintenance: does nothing unless it is switched on in the settings.
 /bin/sh "$dir/remote.sh" &
 remote=$!
+# The power button: sleep and wake.
+/bin/sh "$dir/power.sh" &
+power=$!
 # The frame uses Wi-Fi only: the mobile radio (3G, with Amazon's SIM) is
 # switched off while it runs. Stopping the service powers the modem down;
 # a mere "stopWan" comes back on its own after half a minute.
@@ -76,6 +88,8 @@ while :; do
     ./kindle-telegram >> "$log" 2>&1
     code=$?
     echo "app ended with $code" >> "$log"
+    # The Kindle is being switched off (power.sh): leave the picture alone.
+    [ -e /var/run/kindle-telegram-going-off ] && sleep 120
     [ "$code" = 0 ] && break
     if [ "$code" != 75 ]; then
         if [ $(($(date +%s) - started)) -lt 60 ]; then failures=$((failures + 1)); else failures=0; fi
@@ -83,8 +97,15 @@ while :; do
         sleep 3
     fi
 done
-kill "$watchdog" "$remote" 2>/dev/null
-lipc-set-prop -i com.lab126.powerd preventScreenSaver 0
+kill "$watchdog" "$remote" "$power" 2>/dev/null
+# power.sh's listener, not those of Amazon's own scripts. The stand-in has to
+# be gone before the real GUI takes its name.
+for pid in $(pidof lipc-wait-event); do
+    grep -q PowerButtonHeld "/proc/$pid/cmdline" 2>/dev/null && kill "$pid"
+done
+killall gui-standin 2>/dev/null
+rm -f /var/run/kindle-telegram-asleep
+lipc-set-prop com.lab126.blanket load -s screensaver >> "$log" 2>&1
 : > "$ended"
 /sbin/initctl start wand >/dev/null 2>&1
 [ -n "$KT_BOOT" ] || /sbin/initctl start lab126_gui >> "$log" 2>&1

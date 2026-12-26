@@ -60,6 +60,20 @@ static double now(void)
 
 /* ---- replay (host previews) -------------------------------------------- */
 
+/* After a sleep the old connections are dead: TDLib opens new ones at once. */
+#define NETWORK_BACK "{\"@type\":\"setNetworkType\",\"type\":{\"@type\":\"networkTypeWiFi\"}}"
+
+/* The power button was held: power.sh switches the Kindle off in a moment.
+ * The light goes out, the comic page is saved and the picture stays. */
+static int going_off;
+
+static void power_off(void)
+{
+    going_off = 1;
+    ui_sleep(1);
+    ui_leave();
+}
+
 static void apply_actions(const char *actions)
 {
     char *copy = strdup(actions), *save = NULL;
@@ -84,6 +98,14 @@ static void apply_actions(const char *actions)
             free(line);
             if (file) fclose(file);
             ui_tick(now());
+        } else if (sscanf(item, " %511s", name) == 1 && (!strcmp(name, "sleep") || !strcmp(name, "wake"))) {
+            ui_render();
+            ui_sleep(name[0] == 's');
+        } else if (sscanf(item, " %511s", name) == 1 && !strcmp(name, "hold")) {
+            ui_render();
+            power_off();
+        } else if (sscanf(item, " %511s", name) == 1 && !strcmp(name, "online")) {
+            td_request(NETWORK_BACK);
         } else if (sscanf(item, " pause %d", &x) == 1) {
             /* Real time, for a script the app started in the background. */
             ui_render();
@@ -277,6 +299,18 @@ static void touch_read(void)
 
 static int restart_wanted;      /* "restart" on the control FIFO: end with status 75 */
 
+/* The power button puts the Kindle to sleep and wakes it; powerd does the
+ * real work (suspend to RAM). The frame follows: the light goes out and the
+ * picture stays as it is; on waking the page is drawn again. Amazon's screen
+ * saver pictures are unloaded by start.sh. */
+
+static void power_asleep(int asleep)
+{
+    if (going_off || asleep == ui_asleep()) return;
+    ui_sleep(asleep);
+    if (!asleep) canvas_forget();
+}
+
 static void control_read(int fd)
 {
     static char buffer[256];
@@ -292,6 +326,11 @@ static void control_read(int fd)
             if (sscanf(buffer, "tap %d %d", &x, &y) == 2) ui_tap(x, y);
             else if (!strcmp(buffer, "quit")) app.quit = 1;
             else if (!strcmp(buffer, "restart")) app.quit = restart_wanted = 1;
+            /* power.sh reports the power button: see below. */
+            else if (!strcmp(buffer, "sleep")) power_asleep(1);
+            else if (!strcmp(buffer, "wake")) power_asleep(0);
+            else if (!strcmp(buffer, "online")) td_request(NETWORK_BACK);
+            else if (!strcmp(buffer, "off")) power_off();
             used -= (size_t)(newline + 1 - buffer);
             memmove(buffer, newline + 1, used + 1);
         }
@@ -350,8 +389,10 @@ static int run(void)
         if (control >= 0 && (fds[2].revents & POLLIN)) control_read(control);
         time_now = now();
         ui_tick(time_now);
-        /* In the screen saver state (power button, timeout) the touch screen
-         * is off: a frame stays awake. */
+        /* Every 15 s: the sign of life, and powerd's state in case power.sh
+         * missed a press of the button. Awake, powerd's ten minutes until it
+         * would fall asleep by itself begin anew: preventScreenSaver would do
+         * that too, but then powerd ignores the power button. */
         if (time_now - last_power_check >= 15.0) {
             last_power_check = time_now;
             /* Sign of life for watchdog.sh, which kills a hanging app. */
@@ -363,20 +404,15 @@ static int run(void)
                 }
             }
             {
-                /* Status 3: the Kindle was not awake. Its screen saver may
-                 * have drawn over the frame, so the page is drawn again. */
-                static int was_asleep;
+                /* Status 0: awake. Status 3: not awake. Anything else: powerd did not answer. */
                 int status = system("state=$(lipc-get-prop com.lab126.powerd state 2>/dev/null); "
-                                    "[ \"$state\" = active ] && exit 0; "
-                                    "lipc-set-prop -i com.lab126.powerd wakeUp 1 >/dev/null 2>&1; "
+                                    "[ \"$state\" = active ] && { lipc-set-prop -i com.lab126.powerd "
+                                    "touchScreenSaverTimeout 1 >/dev/null 2>&1; exit 0; }; "
                                     "[ -n \"$state\" ] && exit 3; exit 4");
-                int asleep = status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 3;
-                /* Once per falling asleep, not every 15 s while powerd refuses to wake. */
-                if (asleep && !was_asleep) {
-                    canvas_forget();
-                    ui_repaint();
+                if (status != -1 && WIFEXITED(status)) {
+                    if (WEXITSTATUS(status) == 0) power_asleep(0);
+                    else if (WEXITSTATUS(status) == 3) power_asleep(1);
                 }
-                was_asleep = asleep;
             }
         }
         if ((app.quit || signalled) && !closing) {

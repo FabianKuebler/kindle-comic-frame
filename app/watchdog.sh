@@ -10,6 +10,7 @@ state=${KT_STATE_DIR:-/var/local/kindle-telegram}
 alive=${KT_ALIVE:-/var/run/kindle-telegram-alive}
 log=${KT_LOG:-/var/tmp/kindle-telegram.log}
 busy=${KT_WIFI_BUSY:-/var/run/kindle-telegram-wifi-busy}
+asleep=${KT_ASLEEP:-/var/run/kindle-telegram-asleep}
 
 last_beat=
 silent=0
@@ -23,6 +24,8 @@ while :; do
         age=$(( $(date +%s) - ${since:-0} ))
         [ "$age" -ge 0 ] && [ "$age" -lt 120 ] && setting_up=1
     fi
+    # Not while the frame sleeps (power.sh): Wi-Fi is meant to be off then.
+    [ -e "$asleep" ] && setting_up=1
     if [ "$setting_up" = 0 ] && [ "$(lipc-get-prop com.lab126.wifid cmState 2>/dev/null)" != CONNECTED ] &&
        [ -r "$state/wifi-ssid" ]; then
         IFS= read -r ssid < "$state/wifi-ssid"

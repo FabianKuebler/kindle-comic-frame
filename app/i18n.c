@@ -19,6 +19,7 @@ static const char *const texts[][LANGUAGE_COUNT] = {
      "Messaggi salvati"},
     {"Textgröße", "Text size", "Taille du texte", "Tamaño del texto", "Dimensione del testo"},
     {"Reihenfolge", "Order", "Ordre", "Orden", "Ordine"},
+    {"Im Schlaf abrufen", "Fetch while asleep", "Relever en veille", "Consultar en reposo", "Controlla in standby"},
     {"Neueste zuerst", "Newest first", "Récents d’abord", "Recientes primero", "Recenti prima"},
     {"Älteste zuerst", "Oldest first", "Anciens d’abord", "Antiguos primero", "Vecchi prima"},
     {"Klein", "Small", "Petit", "Pequeño", "Piccolo"},

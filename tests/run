@@ -469,7 +469,7 @@ class TelegramPage(unittest.TestCase):
 
     def test_logging_out_asks_first(self):
         frame = Frame(seen="5000")
-        self.assertEqual(frame.run(MENU, ROW_TELEGRAM, "tap 500 583")["screen"], "confirm-logout")
+        self.assertEqual(frame.run(MENU, ROW_TELEGRAM, "tap 500 693")["screen"], "confirm-logout")
 
     def test_the_order_of_the_messages_is_saved(self):
         frame = Frame(seen="5000")
@@ -707,6 +707,67 @@ class Lighting(unittest.TestCase):
         self.assertEqual((frame.lamp(), frame.file("light")), (8, "8"))
 
 
+class Sleep(unittest.TestCase):
+    """The power button: the frame sleeps and wakes."""
+    LAMP = "tap 512 30"
+
+    def test_asleep_the_light_is_off_and_taps_do_nothing(self):
+        frame = Frame(seen="5000", light="7")
+        state = frame.run(self.LAMP, "sleep", NEXT, MENU)
+        self.assertEqual((state["asleep"], state["screen"], state["comic"], frame.lamp()), ("1", "main", "0", 0))
+
+    def test_waking_brings_the_page_and_the_light_back(self):
+        frame = Frame(seen="5000", light="7")
+        state = frame.run(self.LAMP, "sleep", "wait 5", "wake", NEXT)
+        self.assertEqual((state["asleep"], state["comic"], frame.lamp()), ("0", "1", 7))
+
+    def test_a_dark_frame_wakes_dark(self):
+        frame = Frame(seen="5000", light="7")
+        frame.run("sleep", "wake")
+        self.assertEqual(frame.lamp(), 0)
+
+    def test_a_message_that_comes_while_asleep_lights_up_on_waking(self):
+        frame = Frame(seen="5000", light="7")
+        asleep = frame.run("sleep", frame.feed(text_message(9001, "Guten Morgen")))
+        self.assertEqual((asleep["asleep"], frame.lamp()), ("1", 0))
+        frame.dark()
+        awake = frame.run("sleep", frame.feed(text_message(9002, "Guten Morgen")), "wake")
+        self.assertEqual((awake["asleep"], frame.lamp()), ("0", 7))
+        self.assertIn("Guten Morgen", awake["texts"])
+
+    def test_the_picture_stays_as_it_was(self):
+        frame = Frame(seen="5000")
+        frame.run()
+        page = Path(frame.directory.name, "out.pgm").read_bytes()
+        frame.run("sleep", NEXT, "wait 30")
+        self.assertEqual(page, Path(frame.directory.name, "out.pgm").read_bytes())
+
+    def test_a_message_fetched_while_asleep_is_drawn_without_light(self):
+        frame = Frame(seen="5000", light="7")
+        frame.run()
+        page = Path(frame.directory.name, "out.pgm").read_bytes()
+        state = frame.run("sleep", frame.feed(text_message(9004, "Hallo")))
+        self.assertNotEqual(page, Path(frame.directory.name, "out.pgm").read_bytes())
+        self.assertEqual((state["asleep"], frame.lamp()), ("1", 0))
+
+    def test_held_the_button_leaves_the_picture_dark_and_saves_the_page(self):
+        frame = Frame(seen="5000", light="7")
+        frame.run(self.LAMP, NEXT, "hold", NEXT)
+        self.assertEqual((frame.lamp(), frame.file("comic")), (0, "1"))
+
+    def test_back_online_the_connections_are_reopened(self):
+        frame = Frame(seen="5000")
+        frame.run("online")
+        self.assertIn("setNetworkType", frame.requests())
+
+    def test_how_often_to_fetch_asleep_is_a_setting(self):
+        frame = Frame(seen="5000")
+        frame.run(MENU, ROW_TELEGRAM, "tap 939 583")
+        self.assertEqual(frame.file("sleep-check"), "360")
+        frame.run(MENU, ROW_TELEGRAM, "tap 602 583")
+        self.assertEqual(frame.file("sleep-check"), "0")
+
+
 class Scripts(unittest.TestCase):
     """The device scripts, with stand-ins for the Kindle's commands on PATH."""
 
@@ -744,6 +805,76 @@ class Scripts(unittest.TestCase):
     def file(self, name):
         path = self.state / name
         return path.read_text().strip() if path.exists() else None
+
+    def power(self, *events, fifo=True, **extra):
+        """Runs power.sh over these announcements of powerd; what the app was told."""
+        control, reader = self.root / "control", None
+        if fifo:
+            if not control.exists():
+                os.mkfifo(control)
+            reader = os.open(control, os.O_RDWR | os.O_NONBLOCK)
+        self.command("lipc-wait-event", "; ".join(events))
+        self.command("mount", 'echo "mount $*" >> "$CALLS"')
+        self.command("poweroff", 'echo "poweroff" >> "$CALLS"')
+        self.script("power.sh", KT_CONTROL=str(control), KT_ASLEEP=str(self.root / "asleep"),
+                    KT_GOING_OFF=str(self.root / "going-off"), KT_SHOWIMAGE="/nowhere/shutdown_showimage",
+                    KT_ONCE="1", **extra)
+        if not fifo:
+            return None
+        try:
+            return os.read(reader, 200).decode().split()
+        except BlockingIOError:
+            return []
+        finally:
+            os.close(reader)
+
+    def test_the_power_button_is_passed_on_to_the_frame(self):
+        (self.root / "wifi-state").write_text("CONNECTED\n")
+        self.assertEqual(self.power('echo "goingToScreenSaver 2"'), ["sleep"])
+        self.assertTrue((self.root / "asleep").exists())
+        self.assertEqual(self.power('echo "outOfScreenSaver 1"'), ["wake", "online"])
+        self.assertFalse((self.root / "asleep").exists())
+        self.assertNotIn("preventScreenSaver", self.calls.read_text())      # powerd would ignore the button
+
+    def test_without_the_frames_fifo_the_power_script_writes_nothing(self):
+        self.power('echo "goingToScreenSaver 2"', fifo=False)
+        self.assertFalse((self.root / "control").exists())
+
+    def test_going_to_suspend_the_clock_is_set_to_wake_the_kindle(self):
+        self.power('echo "readyToSuspend 5"')
+        self.assertIn("rtcWakeup 3600", self.calls.read_text())             # an hour unless chosen otherwise
+        self.assertNotIn("deferSuspend", self.calls.read_text())
+        (self.state / "sleep-check").write_text("120\n")
+        self.power('echo "readyToSuspend 5"')
+        self.assertIn("rtcWakeup 7200", self.calls.read_text())
+
+    def test_never_and_comics_only_do_not_wake_the_kindle(self):
+        (self.state / "sleep-check").write_text("0\n")
+        self.power('echo "readyToSuspend 5"')
+        (self.state / "sleep-check").write_text("60\n")
+        (self.state / "telegram").write_text("0\n")
+        self.power('echo "readyToSuspend 5"')
+        self.assertNotIn("rtcWakeup", self.calls.read_text())
+
+    def test_woken_by_the_clock_the_frame_fetches_when_the_wifi_is_up(self):
+        (self.state / "wifi-ssid").write_text("Heimnetz\n")
+        (self.root / "wifi-state").write_text("PENDING\n")
+        self.assertEqual(self.power('echo "goingToScreenSaver 2"; echo "wakeupFromSuspend 3600"'), ["sleep"])
+        self.assertIn("cmConnect Heimnetz", self.calls.read_text())
+        (self.root / "wifi-state").write_text("CONNECTED\n")
+        self.assertEqual(self.power('echo "goingToScreenSaver 2"; echo "wakeupFromSuspend 3600"'), ["sleep", "online"])
+
+    def test_while_it_fetches_the_kindle_does_not_suspend_and_the_clock_is_set_again(self):
+        (self.root / "wifi-state").write_text("PENDING\n")
+        self.command("sleep", "/usr/bin/sleep 0.05")
+        self.power('echo "wakeupFromSuspend 3600"; echo "readyToSuspend 5"')
+        self.assertIn("deferSuspend 60", self.calls.read_text())
+        self.assertIn("rtcWakeup 3600", self.calls.read_text())
+
+    def test_held_the_button_switches_off_without_the_kindles_own_picture(self):
+        self.assertEqual(self.power('echo "PowerButtonHeld 7"'), ["off"])
+        calls = self.calls.read_text()
+        self.assertLess(calls.index("/nowhere/shutdown_showimage"), calls.index("poweroff"))
 
     def test_a_password_that_connects_becomes_the_frames_network(self):
         (self.state / "wifi-pending").write_text("Heimnetz\n")

@@ -23,4 +23,5 @@ $triple-g++ -o build/bin/kindle-telegram.debug $objects vendor/FBInk/Release/lib
   build/sysroot/lib/libssl.a build/sysroot/lib/libcrypto.a build/sysroot/lib/libz.a \
   -static-libstdc++ -static-libgcc -Wl,--gc-sections -lpthread -ldl -lrt -lm 2>&1 | grep -v -e context -e 'garbage collection' || true
 $triple-strip -o build/bin/kindle-telegram build/bin/kindle-telegram.debug
+$triple-gcc -std=gnu11 -O2 -Wall -Wextra -s -o build/bin/gui-standin app/gui-standin.c -ldl
 ls -la build/bin/kindle-telegram build/bin/kindle-telegram-host

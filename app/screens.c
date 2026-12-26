@@ -28,7 +28,7 @@ enum action {
     ACT_KEY, ACT_SHIFT, ACT_SYMBOLS, ACT_BACKSPACE, ACT_SPACE, ACT_OK, ACT_CANCEL,
     ACT_LIGHT, ACT_OPEN_LIGHT, ACT_LIGHT_SET, ACT_LIGHT_STEP, ACT_LIGHT_SIGNAL, ACT_LIGHT_AUTO_OFF,
     ACT_OPEN_TELEGRAM, ACT_TELEGRAM_SET, ACT_RESET_ASK, ACT_RESET_YES, ACT_WIZARD_NEXT,
-    ACT_OPEN_LANGUAGE, ACT_LANGUAGE_SET, ACT_WIFI_PICK, ACT_WIFI_SCAN, ACT_SHOW_LOGIN, ACT_WIZARD_BACK, ACT_SEARCH, ACT_SEARCH_CLEAR, ACT_TEXT_SIZE, ACT_MESSAGE_ORDER, ACT_CHAT_MODE,
+    ACT_OPEN_LANGUAGE, ACT_LANGUAGE_SET, ACT_WIFI_PICK, ACT_WIFI_SCAN, ACT_SHOW_LOGIN, ACT_WIZARD_BACK, ACT_SEARCH, ACT_SEARCH_CLEAR, ACT_TEXT_SIZE, ACT_MESSAGE_ORDER, ACT_SLEEP_CHECK, ACT_CHAT_MODE,
     ACT_ORIENTATION_SET, ACT_NOTICE_CLOSE, ACT_REMOTE, ACT_REMOTE_SET, ACT_REMOTE_YES
 };
 enum { MARGIN = 28, HEADER = 88, ROW = 96, FOOTER = 104, MAX_ZONES = 96, MAX_LINES = 400,
@@ -69,6 +69,10 @@ static struct {
     int settings_light;         /* in the settings; the light is on for them */
     int light_before;           /* level when the settings opened */
     double light_off_at;        /* when a light switched on by hand goes out, 0 = never */
+    /* asleep (power button) */
+    int asleep;                 /* power button: picture frozen, taps do nothing */
+    int sleep_light;            /* the level the light gets back on waking */
+    int sleep_redraw;           /* draw the page once more although asleep */
     /* first start and reset */
     enum wizard wizard;
     int resetting;              /* the reset is under way: logging out, then wiping */
@@ -845,6 +849,8 @@ static int light_now(void)
     int level = -1;
     const char *stand_in = getenv("KT_LIGHT");      /* tests: a file plays the lamp */
     FILE *pipe;
+    /* Asleep the lamp is dark; the rest of the program sees the level it will have again. */
+    if (ui.asleep) return ui.sleep_light;
     if (stand_in && *stand_in) {
         FILE *file = fopen(stand_in, "r");
         level = 0;
@@ -866,6 +872,7 @@ static void light_set(int level)
 {
     char command[96];
     const char *stand_in = getenv("KT_LIGHT");
+    if (ui.asleep) { ui.sleep_light = level; return; }
     if (stand_in && *stand_in) {
         FILE *file = fopen(stand_in, "w");
         if (file) { fprintf(file, "%d\n", level); fclose(file); }
@@ -1115,6 +1122,16 @@ static void draw_telegram(void)
             text_fit(T("Reihenfolge"), MARGIN, y, inner - order_w - 20, row, 36, FONT_SERIF, ALIGN_LEFT);
             choice(names, values, 2, setting("message-order", 0) == 1, w - MARGIN - order_w, y + (row - 64) / 2,
                    order_w, 64, ACT_MESSAGE_ORDER);
+            canvas_fill(0, y + row - 1, w, 1, 110);
+        }
+        {
+            /* Asleep (power button) the Kindle wakes this often to fetch messages; file sleep-check, minutes. */
+            static const char *const names[] = {"Nie", "1 h", "2 h", "6 h"};
+            static const int values[] = {0, 60, 120, 360};
+            int check_w = w > 700 ? 450 : 330, minutes = setting("sleep-check", 60);
+            y += row;
+            text_fit(T("Im Schlaf abrufen"), MARGIN, y, inner - check_w - 20, row, 36, FONT_SERIF, ALIGN_LEFT);
+            choice(names, values, 4, minutes, w - MARGIN - check_w, y + (row - 64) / 2, check_w, 64, ACT_SLEEP_CHECK);
             canvas_fill(0, y + row - 1, w, 1, 110);
         }
         setting_row(y + row, row, T("Abmelden"), "", ACT_LOGOUT_ASK);
@@ -1701,7 +1718,7 @@ static void reset_begin(void)
 
 static void reset_wipe(void)
 {
-    static const char *const files[] = {"chats", "seen", "comic", "light", "light-signal", "light-off", "text-size", "message-order", "logged-in", "wizard",
+    static const char *const files[] = {"chats", "seen", "comic", "light", "light-signal", "light-off", "text-size", "message-order", "sleep-check", "logged-in", "wizard",
                                         "orientation", "telegram", "setup", "remote", "wifi-status", "wifi-ssid", "wifi-pending", "show-login",
                                         "wifi-open", "language", "reset-pending"};
     const char *directory = getenv("KT_APP_DIR");
@@ -1787,6 +1804,7 @@ static void act(const struct zone *hit)
     case ACT_LIGHT_AUTO_OFF: set_setting("light-off", hit->argument); break;
     case ACT_TEXT_SIZE: set_setting("text-size", hit->argument); break;
     case ACT_MESSAGE_ORDER: set_setting("message-order", hit->argument); ui.message = ui.page = 0; break;
+    case ACT_SLEEP_CHECK: set_setting("sleep-check", hit->argument); break;
     case ACT_OPEN_CHATS: ui.screen = SCR_CHATS; ui.list_page = 0; listed_count = listed_fixed = 0; ui.search[0] = 0; break;
     case ACT_OPEN_WIFI: wifi_open(); break;
     case ACT_WIFI_SCAN: wifi_scan(); break;
@@ -1888,8 +1906,38 @@ static void act(const struct zone *hit)
     }
 }
 
+/* The power button: the picture stays as it is, the light goes out and taps
+ * do nothing, until the button is pressed again. Asleep only a new message
+ * is drawn (the Kindle wakes now and then to fetch them); its light comes
+ * on when the frame wakes. */
+void ui_sleep(int asleep)
+{
+    int level;
+    asleep = !!asleep;
+    if (asleep == ui.asleep) return;
+    if (asleep) {
+        level = light_now();
+        light_set(0);
+        ui.sleep_light = level < 0 ? 0 : level;
+        ui.asleep = 1;
+        return;
+    } else {
+        ui.asleep = 0;
+        light_set(ui.sleep_light);
+        ui.last_touch = current_time;
+        if (ui.light_off_at) {
+            int seconds = setting("light-off", 0);
+            ui.light_off_at = seconds > 0 ? current_time + seconds : 0;
+        }
+    }
+    ui.flash = ui.urgent = 1;
+}
+
+int ui_asleep(void) { return ui.asleep; }
+
 void ui_tap(int x, int y)
 {
+    if (ui.asleep) return;
     ui.last_touch = current_time;
     /* Later zones lie on top of earlier ones. */
     for (int i = zone_count - 1; i >= 0; i--)
@@ -1913,6 +1961,8 @@ void ui_tick(double now)
     if (app.new_message) {
         app.new_message = 0;
         if (ui.had_messages) signal_light();
+        /* Asleep nothing is drawn, except a message that was fetched meanwhile. */
+        if (ui.asleep) ui.sleep_redraw = ui.urgent = 1;
         if (ui.screen == SCR_MAIN) ui.flash = 1;
     }
     if (ui.resetting && !app.quit) { reset_tick(now); app.dirty = 1; }
@@ -2032,10 +2082,10 @@ void ui_describe(FILE *out)
     /* Not the list of the last drawing: a page of the settings may have changed it since. */
     pile_load();
     fprintf(out, "screen=%s wizard=%s auth=%s messages=%d message=%d page=%d pages=%d comic=%d comics=%d "
-                 "resetting=%d quit=%d restart=%d orientation=%d language=%d networks=%d notice=%d\n",
+                 "resetting=%d quit=%d restart=%d orientation=%d language=%d networks=%d notice=%d asleep=%d\n",
             screens[ui.screen], steps[ui.wizard], auths[app.auth], shown_count, ui.message, ui.page, ui.pages,
             ui.comic, ui.comics, ui.resetting, app.quit, app.restart, canvas_orientation(),
-            language_current(), network_count, ui.login_lost);
+            language_current(), network_count, ui.login_lost, ui.asleep);
     for (int i = 0; i < shown_count; i++)
         fprintf(out, "message %d kind=%d chat=%lld text=%s\n", i, shown[i]->kind,
                 (long long)shown[i]->chat_id, shown[i]->text);
@@ -2044,6 +2094,8 @@ void ui_describe(FILE *out)
 void ui_render(void)
 {
     static int last_auth = -1;
+    if (ui.asleep && !ui.sleep_redraw) { ui.urgent = 0; return; }
+    ui.sleep_redraw = 0;
     zone_count = 0;
     canvas_clear();
     if (app.auth != last_auth) {
